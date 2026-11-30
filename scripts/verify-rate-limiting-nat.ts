@@ -13,6 +13,7 @@
 
 import 'dotenv/config';
 import { spawn } from 'child_process';
+import { randomBytes } from 'crypto';
 import bcrypt from 'bcryptjs';
 import { prisma, checkPrismaConnection, dbCreateUserSession } from '../server/prismaService.ts';
 import { generateSessionToken } from '../server/rbacMiddleware.ts';
@@ -22,6 +23,7 @@ const TEST_DB_URL = assertIsolatedTestDatabase(
   process.env.TEST_DATABASE_URL || 'postgresql://highflyer@localhost:5432/sahachara_ops_test_db'
 );
 process.env.DATABASE_URL = TEST_DB_URL;
+process.env.SESSION_SECRET = randomBytes(32).toString('hex');
 
 let passed = 0;
 let failed = 0;
@@ -54,19 +56,31 @@ async function main() {
       NEW_RELIC_ENABLED: 'false',
       BETTER_STACK_DISABLE_CONSOLE: 'true'
     },
-    stdio: ['ignore', 'pipe', 'pipe']
+    stdio: ['ignore', 'ignore', 'pipe']
   });
 
   const createdUserIds: string[] = [];
+  let serverError = '';
+  srv.stderr.on('data', (chunk) => {
+    serverError = (serverError + chunk.toString()).slice(-8000);
+  });
 
   try {
+    let ready = false;
     for (let i = 0; i < 80; i++) {
+      if (srv.exitCode !== null || srv.signalCode !== null) {
+        throw new Error(`Rate limiting test server exited before readiness: ${serverError}`);
+      }
       try {
         const r = await fetch(`${baseUrl}/health/ready`);
-        if (r.ok) break;
+        if (r.ok) {
+          ready = true;
+          break;
+        }
       } catch {}
       await new Promise((r) => setTimeout(r, 150));
     }
+    if (!ready) throw new Error(`Rate limiting test server failed to become ready: ${serverError}`);
 
     // Create 25 independent synthetic users sharing 127.0.0.1
     const pwdHash = bcrypt.hashSync('RateLimitTest@2026!', 6);
@@ -91,6 +105,7 @@ async function main() {
 
     // 1. 25 independent users sharing 1 IP -> 15 requests each (375 total) -> 0 HTTP 429s
     let nat429Count = 0;
+    let nat200Count = 0;
     await Promise.all(
       tokens.map(async (tok) => {
         for (let j = 0; j < 15; j++) {
@@ -98,10 +113,12 @@ async function main() {
             headers: { Authorization: `Bearer ${tok}` }
           });
           if (r.status === 429) nat429Count++;
+          if (r.status === 200) nat200Count++;
         }
       })
     );
     assert(nat429Count === 0, `25 users sharing 1 NAT IP completed 375 requests with 0 HTTP 429s (actual=${nat429Count})`);
+    assert(nat200Count === 375, `All 375 shared-NAT requests authenticated and succeeded (HTTP 200 count=${nat200Count})`);
 
     // 2. One abusive user (>300 req/min) hits 429, while User #1 on same IP still gets 200
     const abusiveToken = tokens[0];
