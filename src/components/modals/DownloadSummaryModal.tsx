@@ -74,13 +74,13 @@ export const DownloadSummaryModal: React.FC<DownloadSummaryModalProps> = ({
   const activePanchakarma = patientPanchakarma.find((p) => p.status === 'Active') || patientPanchakarma[0];
   const latestConsultation = patientConsultations[0];
 
-  const handleDownload = () => {
+  const handleDownload = async () => {
     const timestamp = new Date().toISOString();
     const dateStr = timestamp.split('T')[0];
     const safePatientName = `${patient.firstName}_${patient.lastName}`.replace(/[^a-zA-Z0-9_-]/g, '_');
 
     if (selectedFormat === 'pdf') {
-      const doc = generatePatientSummaryPDF({
+      const doc = await generatePatientSummaryPDF({
         patient,
         consultations,
         treatments: treatmentPlans,

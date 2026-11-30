@@ -219,6 +219,10 @@ export const EditPatientModal: React.FC<EditPatientModalProps> = ({
       updates.clinicalNotes = clinicalNotes;
     }
 
+    if ((patient as any).updatedAt) {
+      (updates as any).expectedUpdatedAt = (patient as any).updatedAt;
+    }
+
     onSave(patient.id, updates);
     onClose();
   };

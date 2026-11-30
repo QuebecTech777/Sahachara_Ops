@@ -46,7 +46,20 @@ export function CarbonDataTable<T extends { id?: string | number }>({
   initialSortDirection = 'asc'
 }: CarbonDataTableProps<T>) {
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
   const [sortKey, setSortKey] = useState<string | undefined>(initialSortKey);
+
+  React.useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed) {
+      setDebouncedQuery('');
+      return;
+    }
+    const timer = setTimeout(() => {
+      setDebouncedQuery(trimmed.toLowerCase());
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
   const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>(initialSortDirection);
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
@@ -64,17 +77,26 @@ export function CarbonDataTable<T extends { id?: string | number }>({
     });
   };
 
-  // Filter
+  // Filter (debounced, fast shallow primitive field scan — avoids JSON.stringify per row)
   const filteredData = useMemo(() => {
-    if (!searchQuery.trim()) return data;
+    if (!debouncedQuery) return data;
     if (searchFilter) {
-      return data.filter((item) => searchFilter(item, searchQuery.toLowerCase().trim()));
+      return data.filter((item) => searchFilter(item, debouncedQuery));
     }
     return data.filter((item) => {
-      const rowStr = JSON.stringify(item).toLowerCase();
-      return rowStr.includes(searchQuery.toLowerCase().trim());
+      const record = item as Record<string, unknown>;
+      for (const key in record) {
+        const val = record[key];
+        if (typeof val === 'string' && val.toLowerCase().includes(debouncedQuery)) {
+          return true;
+        }
+        if (typeof val === 'number' && String(val).includes(debouncedQuery)) {
+          return true;
+        }
+      }
+      return false;
     });
-  }, [data, searchQuery, searchFilter]);
+  }, [data, debouncedQuery, searchFilter]);
 
   // Sort
   const sortedData = useMemo(() => {

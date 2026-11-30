@@ -167,8 +167,8 @@ export const PatientDossierModal: React.FC<PatientDossierModalProps> = ({
     }
   };
 
-  const handleQuickExportPdf = () => {
-    const doc = generatePatientSummaryPDF({
+  const handleQuickExportPdf = async () => {
+    const doc = await generatePatientSummaryPDF({
       patient: currentPatient,
       consultations,
       treatments: treatmentPlans,

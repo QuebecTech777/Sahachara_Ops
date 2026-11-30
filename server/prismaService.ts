@@ -88,25 +88,51 @@ export const prisma = new PrismaClient({
 
 export let isPrismaConnected = false;
 
-// Register session active checker for fail-closed session authentication and revocation
-registerActiveUserChecker(async (userId: string, email?: string) => {
+// Register session active checker for fail-closed session authentication and revocation.
+// Every protected request executes a direct primary-key lookup with narrow field selection
+// (no coalescing or TTL cache) to guarantee immediate suspension/role-change enforcement.
+registerActiveUserChecker(async (userId: string, email?: string, sessionId?: string, tokenIat?: number) => {
   // 1. Fail closed on database unavailability
   if (!isPrismaConnected) {
     return { isActive: false, isUnavailable: true, statusReason: 'unavailable' };
   }
 
   try {
-    // 2. Query user identity with linked staff member
+    // 2. Direct primary-key lookup with narrow field selection (avoids OR scan & passwordHash payload)
     const cleanEmail = email ? email.toLowerCase().trim() : undefined;
-    const u = await prisma.user.findFirst({
-      where: {
-        OR: [
-          { id: userId },
-          ...(cleanEmail ? [{ email: cleanEmail }] : [])
-        ]
-      },
-      include: { staffMember: true }
+    const userSelect = {
+      id: true,
+      email: true,
+      role: true,
+      status: true,
+      isSuspended: true,
+      suspendedAt: true,
+      archivedAt: true,
+      sessionInvalidBefore: true,
+      staffMember: {
+        select: {
+          id: true,
+          userId: true,
+          status: true,
+          role: true,
+          isSuspended: true,
+          suspendedAt: true,
+          archivedAt: true
+        }
+      }
+    } as const;
+
+    let u = await prisma.user.findUnique({
+      where: { id: userId },
+      select: userSelect
     });
+
+    if (!u && cleanEmail) {
+      u = await prisma.user.findUnique({
+        where: { email: cleanEmail },
+        select: userSelect
+      });
+    }
 
     // 3. User does not exist in master identity table -> Fail closed (HTTP 401)
     if (!u) {
@@ -127,6 +153,22 @@ registerActiveUserChecker(async (userId: string, email?: string) => {
       return { isActive: false, statusReason: 'inactive' };
     }
 
+    // 4b. Account-wide session invalidation timestamp (for legacy/stateless tokens without sessionId)
+    if (!sessionId && u.sessionInvalidBefore && tokenIat && tokenIat < Math.floor(u.sessionInvalidBefore.getTime() / 1000)) {
+      return { isActive: false, statusReason: 'session_revoked' };
+    }
+
+    // 4c. Individual server-side session lifecycle check (logout / targeted revocation)
+    if (sessionId) {
+      const sess = await prisma.userSession.findUnique({
+        where: { id: sessionId },
+        select: { userId: true, revokedAt: true, expiresAt: true }
+      });
+      if (!sess || sess.userId !== u.id || sess.revokedAt !== null || sess.expiresAt <= new Date()) {
+        return { isActive: false, statusReason: 'session_revoked' };
+      }
+    }
+
     const userRole = validateAndNormalizeRole(u.role);
     if (!userRole) {
       return { isActive: false, statusReason: 'role_mismatch' };
@@ -136,13 +178,22 @@ registerActiveUserChecker(async (userId: string, email?: string) => {
     let staff = u.staffMember;
     if (!staff && u.email) {
       staff = await prisma.staffMember.findUnique({
-        where: { email: u.email }
+        where: { email: u.email },
+        select: {
+          id: true,
+          userId: true,
+          status: true,
+          role: true,
+          isSuspended: true,
+          suspendedAt: true,
+          archivedAt: true
+        }
       });
       if (staff && !staff.userId) {
         prisma.staffMember.update({
           where: { id: staff.id },
           data: { userId: u.id }
-        }).catch(() => {});
+        }).catch(() => { });
       }
     }
 
@@ -223,7 +274,7 @@ export async function checkPrismaConnection(): Promise<boolean> {
 }
 
 // Check on boot
-checkPrismaConnection().catch(() => {});
+checkPrismaConnection().catch(() => { });
 
 // Clinic metadata constants
 export const CLINIC_METADATA = {
@@ -339,328 +390,328 @@ export async function ensureDefaultDatabaseUsers() {
       const pharmaHash = bcrypt.hashSync('Pharmacy@Sahachara2026!', 10);
       const accountantHash = bcrypt.hashSync('Account@Sahachara2026!', 10);
 
-    // 2. ADMIN - Operations Administrator
-    const uAdmin = await prisma.user.upsert({
-      where: { email: 'admin.ops@sahachara.com' },
-      update: { role: 'ADMIN', status: 'active', isSuspended: false, archivedAt: null },
-      create: {
-        id: 'usr-admin',
-        email: 'admin.ops@sahachara.com',
-        name: 'Marcus Sterling',
-        role: 'ADMIN',
-        passwordHash: adminHash,
-        status: 'active',
-        department: 'Hospital Administration Directorate'
-      }
-    });
-    await prisma.staffMember.upsert({
-      where: { email: 'admin.ops@sahachara.com' },
-      update: { role: 'ADMIN', status: 'active', userId: uAdmin.id, isSuspended: false, archivedAt: null },
-      create: {
-        id: 'stf-admin-01',
-        employeeId: 'STF-2026-00001',
-        name: 'Marcus Sterling',
-        role: 'ADMIN',
-        designation: 'Operations Administrator',
-        department: 'Hospital Administration Directorate',
-        email: 'admin.ops@sahachara.com',
-        phone: '+91 98450 11111',
-        status: 'active',
-        userId: uAdmin.id
-      }
-    });
-
-    // 3. DOCTOR - Modern & Emergency Medicine Physician
-    const uDoc = await prisma.user.upsert({
-      where: { email: 'robert.rivera@sahachara.com' },
-      update: { role: 'DOCTOR', status: 'active', isSuspended: false, archivedAt: null },
-      create: {
-        id: 'usr-doc',
-        email: 'robert.rivera@sahachara.com',
-        name: 'Dr. Robert Rivera, MD',
-        role: 'DOCTOR',
-        passwordHash: docHash,
-        status: 'active',
-        department: 'Emergency & Acute Care',
-        licenseNumber: 'MD-NY-77142'
-      }
-    });
-    await prisma.staffMember.upsert({
-      where: { email: 'robert.rivera@sahachara.com' },
-      update: { role: 'DOCTOR', status: 'active', userId: uDoc.id, isSuspended: false, archivedAt: null, licenseNumber: 'MD-NY-77142' },
-      create: {
-        id: 'stf-doc-01',
-        employeeId: 'STF-2026-00002',
-        name: 'Dr. Robert Rivera, MD',
-        role: 'DOCTOR',
-        designation: 'Senior Medical Officer',
-        department: 'Emergency & Acute Care',
-        email: 'robert.rivera@sahachara.com',
-        phone: '+91 98450 22222',
-        licenseNumber: 'MD-NY-77142',
-        status: 'active',
-        userId: uDoc.id
-      }
-    });
-
-    // 4. VAIDYA - Ayurvedic Physician
-    const uVaidya = await prisma.user.upsert({
-      where: { email: 'sarah.chen@sahachara.com' },
-      update: { role: 'VAIDYA', status: 'active', isSuspended: false, archivedAt: null },
-      create: {
-        id: 'usr-vaidya',
-        email: 'sarah.chen@sahachara.com',
-        name: 'Dr. Sarah Chen, BAMS, MD (Ayu)',
-        role: 'VAIDYA',
-        passwordHash: vaidyaHash,
-        status: 'active',
-        department: 'Kayachikitsa & Panchakarma',
-        licenseNumber: 'AYUSH-KL-88201'
-      }
-    });
-    await prisma.staffMember.upsert({
-      where: { email: 'sarah.chen@sahachara.com' },
-      update: { role: 'VAIDYA', status: 'active', userId: uVaidya.id, isSuspended: false, archivedAt: null, licenseNumber: 'AYUSH-KL-88201' },
-      create: {
-        id: 'stf-vaidya-01',
-        employeeId: 'STF-2026-00003',
-        name: 'Dr. Sarah Chen, BAMS, MD (Ayu)',
-        role: 'VAIDYA',
-        designation: 'Senior Vaidya Practitioner',
-        department: 'Kayachikitsa & Panchakarma',
-        email: 'sarah.chen@sahachara.com',
-        phone: '+91 98450 33333',
-        licenseNumber: 'AYUSH-KL-88201',
-        status: 'active',
-        userId: uVaidya.id
-      }
-    });
-
-    // 5. RECEPTIONIST - Admissions & Front Desk
-    const uRec = await prisma.user.upsert({
-      where: { email: 'receptionist@sahachara.com' },
-      update: { role: 'RECEPTIONIST', status: 'active', isSuspended: false, archivedAt: null },
-      create: {
-        id: 'usr-reception',
-        email: 'receptionist@sahachara.com',
-        name: 'Kavita Sharma',
-        role: 'RECEPTIONIST',
-        passwordHash: receptionHash,
-        status: 'active',
-        department: 'Patient Admissions & Customer Care'
-      }
-    });
-    await prisma.staffMember.upsert({
-      where: { email: 'receptionist@sahachara.com' },
-      update: { role: 'RECEPTIONIST', status: 'active', userId: uRec.id, isSuspended: false, archivedAt: null },
-      create: {
-        id: 'stf-rec-01',
-        employeeId: 'STF-2026-00004',
-        name: 'Kavita Sharma',
-        role: 'RECEPTIONIST',
-        designation: 'Chief Reception Officer',
-        department: 'Patient Admissions & Customer Care',
-        email: 'receptionist@sahachara.com',
-        phone: '+91 98450 44444',
-        status: 'active',
-        userId: uRec.id
-      }
-    });
-
-    // 6. PHARMACIST - Pharmacy & Dispensary
-    const uPharma = await prisma.user.upsert({
-      where: { email: 'pharmacist@sahachara.com' },
-      update: { role: 'PHARMACIST', status: 'active', isSuspended: false, archivedAt: null },
-      create: {
-        id: 'usr-pharma',
-        email: 'pharmacist@sahachara.com',
-        name: 'Rajesh Nair, RPh',
-        role: 'PHARMACIST',
-        passwordHash: pharmaHash,
-        status: 'active',
-        department: 'Ayurvedic Pharmacy & Dispensary'
-      }
-    });
-    await prisma.staffMember.upsert({
-      where: { email: 'pharmacist@sahachara.com' },
-      update: { role: 'PHARMACIST', status: 'active', userId: uPharma.id, isSuspended: false, archivedAt: null },
-      create: {
-        id: 'stf-pharma-01',
-        employeeId: 'STF-2026-00005',
-        name: 'Rajesh Nair, RPh',
-        role: 'PHARMACIST',
-        designation: 'Chief Pharmacist',
-        department: 'Ayurvedic Pharmacy & Dispensary',
-        email: 'pharmacist@sahachara.com',
-        phone: '+91 98450 55555',
-        status: 'active',
-        userId: uPharma.id
-      }
-    });
-
-    // 6b. Second Pharmacist for cross-user idempotency verification
-    const uPharma2 = await prisma.user.upsert({
-      where: { email: 'other.pharmacist@sahachara.com' },
-      update: { role: 'PHARMACIST', status: 'active', isSuspended: false, archivedAt: null },
-      create: {
-        id: 'usr-pharma-2',
-        email: 'other.pharmacist@sahachara.com',
-        name: 'Pharm. Sunita Verma',
-        role: 'PHARMACIST',
-        passwordHash: pharmaHash,
-        status: 'active',
-        department: 'Ayurvedic Pharmacy & Dispensary'
-      }
-    });
-    await prisma.staffMember.upsert({
-      where: { email: 'other.pharmacist@sahachara.com' },
-      update: { role: 'PHARMACIST', status: 'active', userId: uPharma2.id, isSuspended: false, archivedAt: null },
-      create: {
-        id: 'stf-pharma-02',
-        employeeId: 'STF-2026-00025',
-        name: 'Pharm. Sunita Verma',
-        role: 'PHARMACIST',
-        designation: 'Staff Pharmacist',
-        department: 'Ayurvedic Pharmacy & Dispensary',
-        email: 'other.pharmacist@sahachara.com',
-        phone: '+91 98450 55556',
-        status: 'active',
-        userId: uPharma2.id
-      }
-    });
-
-    // 7. ACCOUNTANT - Patient Financial Services
-    const uAcc = await prisma.user.upsert({
-      where: { email: 'accountant@sahachara.com' },
-      update: { role: 'ACCOUNTANT', status: 'active', isSuspended: false, archivedAt: null },
-      create: {
-        id: 'usr-accountant',
-        email: 'accountant@sahachara.com',
-        name: 'Anand Pillai',
-        role: 'ACCOUNTANT',
-        passwordHash: accountantHash,
-        status: 'active',
-        department: 'Finance & Patient Accounts'
-      }
-    });
-    await prisma.staffMember.upsert({
-      where: { email: 'accountant@sahachara.com' },
-      update: { role: 'ACCOUNTANT', status: 'active', userId: uAcc.id, isSuspended: false, archivedAt: null },
-      create: {
-        id: 'stf-acc-01',
-        employeeId: 'STF-2026-00006',
-        name: 'Anand Pillai',
-        role: 'ACCOUNTANT',
-        designation: 'Senior Hospital Accountant',
-        department: 'Finance & Patient Accounts',
-        email: 'accountant@sahachara.com',
-        phone: '+91 98450 66666',
-        status: 'active',
-        userId: uAcc.id
-      }
-    });
-
-    // 7b. Additional financial testing accounts for verify-financial-operations suite
-    const finTestUsers = [
-      { id: 'adm-user-001', email: 'admin@sahachara.com', name: 'Hospital Admin', role: 'ADMIN', hash: adminHash },
-      { id: 'acc-user-001', email: 'accountant-fin@sahachara.com', name: 'Chief Accountant', role: 'ACCOUNTANT', hash: accountantHash },
-      { id: 'acc-user-002', email: 'accountant2@sahachara.com', name: 'Staff Accountant', role: 'ACCOUNTANT', hash: accountantHash },
-      { id: 'doc-user-001', email: 'doctor@sahachara.com', name: 'Dr. Rivera', role: 'DOCTOR', hash: docHash },
-      { id: 'vai-user-001', email: 'vaidya@sahachara.com', name: 'Vaidya Sharma', role: 'VAIDYA', hash: vaidyaHash },
-      { id: 'rec-user-001', email: 'reception@sahachara.com', name: 'Receptionist Desk', role: 'RECEPTIONIST', hash: receptionHash },
-      { id: 'phm-user-001', email: 'pharmacy@sahachara.com', name: 'Pharmacist Menon', role: 'PHARMACIST', hash: pharmaHash }
-    ];
-
-    for (let i = 0; i < finTestUsers.length; i++) {
-      const fu = finTestUsers[i];
-      const createdU = await prisma.user.upsert({
-        where: { id: fu.id },
-        update: { role: fu.role, status: 'active', isSuspended: false, archivedAt: null },
+      // 2. ADMIN - Operations Administrator
+      const uAdmin = await prisma.user.upsert({
+        where: { email: 'admin.ops@sahachara.com' },
+        update: { role: 'ADMIN', status: 'active', isSuspended: false, archivedAt: null },
         create: {
-          id: fu.id,
-          email: fu.email,
-          name: fu.name,
-          role: fu.role,
-          passwordHash: fu.hash,
+          id: 'usr-admin',
+          email: 'admin.ops@sahachara.com',
+          name: 'Marcus Sterling',
+          role: 'ADMIN',
+          passwordHash: adminHash,
           status: 'active',
-          department: 'Hospital Operations'
+          department: 'Hospital Administration Directorate'
         }
       });
       await prisma.staffMember.upsert({
-        where: { id: `stf-${fu.id}` },
-        update: { role: fu.role, status: 'active', userId: createdU.id, isSuspended: false, archivedAt: null },
+        where: { email: 'admin.ops@sahachara.com' },
+        update: { role: 'ADMIN', status: 'active', userId: uAdmin.id, isSuspended: false, archivedAt: null },
         create: {
-          id: `stf-${fu.id}`,
-          employeeId: `STF-2026-000${10 + i}`,
-          name: fu.name,
-          role: fu.role,
-          designation: `${fu.role} Specialist`,
-          department: 'Hospital Operations',
-          email: fu.email,
-          phone: `+91 98450 7777${i}`,
+          id: 'stf-admin-01',
+          employeeId: 'STF-2026-00001',
+          name: 'Marcus Sterling',
+          role: 'ADMIN',
+          designation: 'Operations Administrator',
+          department: 'Hospital Administration Directorate',
+          email: 'admin.ops@sahachara.com',
+          phone: '+91 98450 11111',
           status: 'active',
-          userId: createdU.id
+          userId: uAdmin.id
         }
       });
+
+      // 3. DOCTOR - Modern & Emergency Medicine Physician
+      const uDoc = await prisma.user.upsert({
+        where: { email: 'robert.rivera@sahachara.com' },
+        update: { role: 'DOCTOR', status: 'active', isSuspended: false, archivedAt: null },
+        create: {
+          id: 'usr-doc',
+          email: 'robert.rivera@sahachara.com',
+          name: 'Dr. Robert Rivera, MD',
+          role: 'DOCTOR',
+          passwordHash: docHash,
+          status: 'active',
+          department: 'Emergency & Acute Care',
+          licenseNumber: 'MD-NY-77142'
+        }
+      });
+      await prisma.staffMember.upsert({
+        where: { email: 'robert.rivera@sahachara.com' },
+        update: { role: 'DOCTOR', status: 'active', userId: uDoc.id, isSuspended: false, archivedAt: null, licenseNumber: 'MD-NY-77142' },
+        create: {
+          id: 'stf-doc-01',
+          employeeId: 'STF-2026-00002',
+          name: 'Dr. Robert Rivera, MD',
+          role: 'DOCTOR',
+          designation: 'Senior Medical Officer',
+          department: 'Emergency & Acute Care',
+          email: 'robert.rivera@sahachara.com',
+          phone: '+91 98450 22222',
+          licenseNumber: 'MD-NY-77142',
+          status: 'active',
+          userId: uDoc.id
+        }
+      });
+
+      // 4. VAIDYA - Ayurvedic Physician
+      const uVaidya = await prisma.user.upsert({
+        where: { email: 'sarah.chen@sahachara.com' },
+        update: { role: 'VAIDYA', status: 'active', isSuspended: false, archivedAt: null },
+        create: {
+          id: 'usr-vaidya',
+          email: 'sarah.chen@sahachara.com',
+          name: 'Dr. Sarah Chen, BAMS, MD (Ayu)',
+          role: 'VAIDYA',
+          passwordHash: vaidyaHash,
+          status: 'active',
+          department: 'Kayachikitsa & Panchakarma',
+          licenseNumber: 'AYUSH-KL-88201'
+        }
+      });
+      await prisma.staffMember.upsert({
+        where: { email: 'sarah.chen@sahachara.com' },
+        update: { role: 'VAIDYA', status: 'active', userId: uVaidya.id, isSuspended: false, archivedAt: null, licenseNumber: 'AYUSH-KL-88201' },
+        create: {
+          id: 'stf-vaidya-01',
+          employeeId: 'STF-2026-00003',
+          name: 'Dr. Sarah Chen, BAMS, MD (Ayu)',
+          role: 'VAIDYA',
+          designation: 'Senior Vaidya Practitioner',
+          department: 'Kayachikitsa & Panchakarma',
+          email: 'sarah.chen@sahachara.com',
+          phone: '+91 98450 33333',
+          licenseNumber: 'AYUSH-KL-88201',
+          status: 'active',
+          userId: uVaidya.id
+        }
+      });
+
+      // 5. RECEPTIONIST - Admissions & Front Desk
+      const uRec = await prisma.user.upsert({
+        where: { email: 'receptionist@sahachara.com' },
+        update: { role: 'RECEPTIONIST', status: 'active', isSuspended: false, archivedAt: null },
+        create: {
+          id: 'usr-reception',
+          email: 'receptionist@sahachara.com',
+          name: 'Kavita Sharma',
+          role: 'RECEPTIONIST',
+          passwordHash: receptionHash,
+          status: 'active',
+          department: 'Patient Admissions & Customer Care'
+        }
+      });
+      await prisma.staffMember.upsert({
+        where: { email: 'receptionist@sahachara.com' },
+        update: { role: 'RECEPTIONIST', status: 'active', userId: uRec.id, isSuspended: false, archivedAt: null },
+        create: {
+          id: 'stf-rec-01',
+          employeeId: 'STF-2026-00004',
+          name: 'Kavita Sharma',
+          role: 'RECEPTIONIST',
+          designation: 'Chief Reception Officer',
+          department: 'Patient Admissions & Customer Care',
+          email: 'receptionist@sahachara.com',
+          phone: '+91 98450 44444',
+          status: 'active',
+          userId: uRec.id
+        }
+      });
+
+      // 6. PHARMACIST - Pharmacy & Dispensary
+      const uPharma = await prisma.user.upsert({
+        where: { email: 'pharmacist@sahachara.com' },
+        update: { role: 'PHARMACIST', status: 'active', isSuspended: false, archivedAt: null },
+        create: {
+          id: 'usr-pharma',
+          email: 'pharmacist@sahachara.com',
+          name: 'Rajesh Nair, RPh',
+          role: 'PHARMACIST',
+          passwordHash: pharmaHash,
+          status: 'active',
+          department: 'Ayurvedic Pharmacy & Dispensary'
+        }
+      });
+      await prisma.staffMember.upsert({
+        where: { email: 'pharmacist@sahachara.com' },
+        update: { role: 'PHARMACIST', status: 'active', userId: uPharma.id, isSuspended: false, archivedAt: null },
+        create: {
+          id: 'stf-pharma-01',
+          employeeId: 'STF-2026-00005',
+          name: 'Rajesh Nair, RPh',
+          role: 'PHARMACIST',
+          designation: 'Chief Pharmacist',
+          department: 'Ayurvedic Pharmacy & Dispensary',
+          email: 'pharmacist@sahachara.com',
+          phone: '+91 98450 55555',
+          status: 'active',
+          userId: uPharma.id
+        }
+      });
+
+      // 6b. Second Pharmacist for cross-user idempotency verification
+      const uPharma2 = await prisma.user.upsert({
+        where: { email: 'other.pharmacist@sahachara.com' },
+        update: { role: 'PHARMACIST', status: 'active', isSuspended: false, archivedAt: null },
+        create: {
+          id: 'usr-pharma-2',
+          email: 'other.pharmacist@sahachara.com',
+          name: 'Pharm. Sunita Verma',
+          role: 'PHARMACIST',
+          passwordHash: pharmaHash,
+          status: 'active',
+          department: 'Ayurvedic Pharmacy & Dispensary'
+        }
+      });
+      await prisma.staffMember.upsert({
+        where: { email: 'other.pharmacist@sahachara.com' },
+        update: { role: 'PHARMACIST', status: 'active', userId: uPharma2.id, isSuspended: false, archivedAt: null },
+        create: {
+          id: 'stf-pharma-02',
+          employeeId: 'STF-2026-00025',
+          name: 'Pharm. Sunita Verma',
+          role: 'PHARMACIST',
+          designation: 'Staff Pharmacist',
+          department: 'Ayurvedic Pharmacy & Dispensary',
+          email: 'other.pharmacist@sahachara.com',
+          phone: '+91 98450 55556',
+          status: 'active',
+          userId: uPharma2.id
+        }
+      });
+
+      // 7. ACCOUNTANT - Patient Financial Services
+      const uAcc = await prisma.user.upsert({
+        where: { email: 'accountant@sahachara.com' },
+        update: { role: 'ACCOUNTANT', status: 'active', isSuspended: false, archivedAt: null },
+        create: {
+          id: 'usr-accountant',
+          email: 'accountant@sahachara.com',
+          name: 'Anand Pillai',
+          role: 'ACCOUNTANT',
+          passwordHash: accountantHash,
+          status: 'active',
+          department: 'Finance & Patient Accounts'
+        }
+      });
+      await prisma.staffMember.upsert({
+        where: { email: 'accountant@sahachara.com' },
+        update: { role: 'ACCOUNTANT', status: 'active', userId: uAcc.id, isSuspended: false, archivedAt: null },
+        create: {
+          id: 'stf-acc-01',
+          employeeId: 'STF-2026-00006',
+          name: 'Anand Pillai',
+          role: 'ACCOUNTANT',
+          designation: 'Senior Hospital Accountant',
+          department: 'Finance & Patient Accounts',
+          email: 'accountant@sahachara.com',
+          phone: '+91 98450 66666',
+          status: 'active',
+          userId: uAcc.id
+        }
+      });
+
+      // 7b. Additional financial testing accounts for verify-financial-operations suite
+      const finTestUsers = [
+        { id: 'adm-user-001', email: 'admin@sahachara.com', name: 'Hospital Admin', role: 'ADMIN', hash: adminHash },
+        { id: 'acc-user-001', email: 'accountant-fin@sahachara.com', name: 'Chief Accountant', role: 'ACCOUNTANT', hash: accountantHash },
+        { id: 'acc-user-002', email: 'accountant2@sahachara.com', name: 'Staff Accountant', role: 'ACCOUNTANT', hash: accountantHash },
+        { id: 'doc-user-001', email: 'doctor@sahachara.com', name: 'Dr. Rivera', role: 'DOCTOR', hash: docHash },
+        { id: 'vai-user-001', email: 'vaidya@sahachara.com', name: 'Vaidya Sharma', role: 'VAIDYA', hash: vaidyaHash },
+        { id: 'rec-user-001', email: 'reception@sahachara.com', name: 'Receptionist Desk', role: 'RECEPTIONIST', hash: receptionHash },
+        { id: 'phm-user-001', email: 'pharmacy@sahachara.com', name: 'Pharmacist Menon', role: 'PHARMACIST', hash: pharmaHash }
+      ];
+
+      for (let i = 0; i < finTestUsers.length; i++) {
+        const fu = finTestUsers[i];
+        const createdU = await prisma.user.upsert({
+          where: { id: fu.id },
+          update: { role: fu.role, status: 'active', isSuspended: false, archivedAt: null },
+          create: {
+            id: fu.id,
+            email: fu.email,
+            name: fu.name,
+            role: fu.role,
+            passwordHash: fu.hash,
+            status: 'active',
+            department: 'Hospital Operations'
+          }
+        });
+        await prisma.staffMember.upsert({
+          where: { id: `stf-${fu.id}` },
+          update: { role: fu.role, status: 'active', userId: createdU.id, isSuspended: false, archivedAt: null },
+          create: {
+            id: `stf-${fu.id}`,
+            employeeId: `STF-2026-000${10 + i}`,
+            name: fu.name,
+            role: fu.role,
+            designation: `${fu.role} Specialist`,
+            department: 'Hospital Operations',
+            email: fu.email,
+            phone: `+91 98450 7777${i}`,
+            status: 'active',
+            userId: createdU.id
+          }
+        });
+      }
+
+      // Also support 'sa-user-001' as SUPER_ADMIN without StaffMember
+      await prisma.user.upsert({
+        where: { id: 'sa-user-001' },
+        update: { role: 'SUPER_ADMIN', status: 'active', isSuspended: false, archivedAt: null },
+        create: {
+          id: 'sa-user-001',
+          email: 'superadmin@sahachara.com',
+          name: 'Sahachara Systems',
+          role: 'SUPER_ADMIN',
+          passwordHash: adminHash,
+          status: 'active',
+          department: 'Executive Governance'
+        }
+      });
+
+      // Remove legacy nurse user if present
+      await prisma.user.deleteMany({
+        where: { email: 'rachel.thorne@sahachara.com' }
+      });
+
+      // 8. Onboarding Staff (Requires PIN Activation) - RECEPTIONIST role
+      await prisma.user.deleteMany({
+        where: { email: 'priya.nair@sahachara.com' }
+      });
+      const priyaPinHash = bcrypt.hashSync('849201', 10);
+      await prisma.staffMember.upsert({
+        where: { email: 'priya.nair@sahachara.com' },
+        update: {
+          role: 'RECEPTIONIST',
+          designation: 'Clinical Ward Admissions Coordinator',
+          status: 'pending_activation',
+          activationPin: null,
+          activationPinHash: priyaPinHash
+        },
+        create: {
+          id: 'stf-106',
+          employeeId: 'EMP-AY-106',
+          name: 'Priya Nair, BSN',
+          role: 'RECEPTIONIST',
+          designation: 'Clinical Ward Admissions Coordinator',
+          department: 'Ayurvedic Inpatient Facility (IPD)',
+          email: 'priya.nair@sahachara.com',
+          phone: '+91 98450 99422',
+          licenseNumber: 'REG-REC-KL-55102',
+          status: 'pending_activation',
+          shift: 'Morning (07:00-15:00)',
+          qualification: 'B.Sc Administration',
+          joiningDate: '2026-01-10',
+          activationPin: null,
+          activationPinHash: priyaPinHash
+        }
+      });
+
+      console.log('[Prisma Seed] Default 7 RBAC staff accounts verified successfully in PostgreSQL (Tariff catalogue initially empty).');
+    } catch (err) {
+      console.warn('[Prisma Seed] Seed user verification notice:', err);
     }
-
-    // Also support 'sa-user-001' as SUPER_ADMIN without StaffMember
-    await prisma.user.upsert({
-      where: { id: 'sa-user-001' },
-      update: { role: 'SUPER_ADMIN', status: 'active', isSuspended: false, archivedAt: null },
-      create: {
-        id: 'sa-user-001',
-        email: 'superadmin@sahachara.com',
-        name: 'Sahachara Systems',
-        role: 'SUPER_ADMIN',
-        passwordHash: adminHash,
-        status: 'active',
-        department: 'Executive Governance'
-      }
-    });
-
-    // Remove legacy nurse user if present
-    await prisma.user.deleteMany({
-      where: { email: 'rachel.thorne@sahachara.com' }
-    });
-
-    // 8. Onboarding Staff (Requires PIN Activation) - RECEPTIONIST role
-    await prisma.user.deleteMany({
-      where: { email: 'priya.nair@sahachara.com' }
-    });
-    const priyaPinHash = bcrypt.hashSync('849201', 10);
-    await prisma.staffMember.upsert({
-      where: { email: 'priya.nair@sahachara.com' },
-      update: {
-        role: 'RECEPTIONIST',
-        designation: 'Clinical Ward Admissions Coordinator',
-        status: 'pending_activation',
-        activationPin: null,
-        activationPinHash: priyaPinHash
-      },
-      create: {
-        id: 'stf-106',
-        employeeId: 'EMP-AY-106',
-        name: 'Priya Nair, BSN',
-        role: 'RECEPTIONIST',
-        designation: 'Clinical Ward Admissions Coordinator',
-        department: 'Ayurvedic Inpatient Facility (IPD)',
-        email: 'priya.nair@sahachara.com',
-        phone: '+91 98450 99422',
-        licenseNumber: 'REG-REC-KL-55102',
-        status: 'pending_activation',
-        shift: 'Morning (07:00-15:00)',
-        qualification: 'B.Sc Administration',
-        joiningDate: '2026-01-10',
-        activationPin: null,
-        activationPinHash: priyaPinHash
-      }
-    });
-
-    console.log('[Prisma Seed] Default 7 RBAC staff accounts verified successfully in PostgreSQL (Tariff catalogue initially empty).');
-  } catch (err) {
-    console.warn('[Prisma Seed] Seed user verification notice:', err);
-  }
   })();
 
   return seedPromise;
@@ -794,11 +845,13 @@ export async function authenticateStaffUser(email: string, password?: string): P
           status: 'active'
         };
 
+        const jti = await dbCreateUserSession(appUser.id);
         const token = generateSessionToken({
           userId: appUser.id,
           email: appUser.email,
           role: appUser.role,
-          name: appUser.name
+          name: appUser.name,
+          jti
         });
 
         hospitalStore.logAudit(
@@ -845,11 +898,18 @@ export async function authenticateStaffUser(email: string, password?: string): P
         };
       }
     } catch (err) {
+      if (process.env.NODE_ENV === 'production') {
+        throw new Error('DatabaseUnavailable: Authoritative authentication service unavailable.');
+      }
       console.warn('[Prisma Auth] Error querying user from database:', err);
     }
   }
 
-  // 2. Query in-memory store only when database is unavailable
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('DatabaseUnavailable: Authoritative authentication service unavailable.');
+  }
+
+  // 2. Query in-memory store only in non-production environments when database is unavailable
   const matchedStaff = hospitalStore.staff.find((s) => s.email.toLowerCase() === cleanEmail);
   const matchedUser = hospitalStore.users.find((u) => u.email.toLowerCase() === cleanEmail);
 
@@ -1013,10 +1073,10 @@ export async function activateStaffAccount(
       if (!isPinValid) {
         const nextAttempts = currentAttempts + 1;
         if (dbStaff) {
-          await prisma.staffMember.update({ where: { id: dbStaff.id }, data: { pinAttempts: nextAttempts } }).catch(() => {});
+          await prisma.staffMember.update({ where: { id: dbStaff.id }, data: { pinAttempts: nextAttempts } }).catch(() => { });
         }
         if (dbUser) {
-          await prisma.user.update({ where: { id: dbUser.id }, data: { pinAttempts: nextAttempts } }).catch(() => {});
+          await prisma.user.update({ where: { id: dbUser.id }, data: { pinAttempts: nextAttempts } }).catch(() => { });
         }
         return {
           success: false,
@@ -1099,11 +1159,13 @@ export async function activateStaffAccount(
         status: 'active'
       };
 
+      const jti = await dbCreateUserSession(appUser.id);
       const token = generateSessionToken({
         userId: appUser.id,
         email: appUser.email,
         role: appUser.role,
-        name: appUser.name
+        name: appUser.name,
+        jti
       });
 
       hospitalStore.logAudit(
@@ -1121,8 +1183,15 @@ export async function activateStaffAccount(
         message: 'Your staff account has been successfully activated! Welcome to Sahachara Ops.'
       };
     } catch (err) {
+      if (process.env.NODE_ENV === 'production') {
+        throw new Error('DatabaseUnavailable: Authoritative activation service unavailable.');
+      }
       console.warn('[Prisma Activation] Fallback to database store:', err);
     }
+  }
+
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('DatabaseUnavailable: Authoritative activation service unavailable.');
   }
 
   // 2. Query in-memory database store
@@ -1244,7 +1313,7 @@ export function mapDbPatientToPatient(p: any): Patient {
     phone: p.phone,
     secondaryPhone: p.secondaryPhone || undefined,
     email: p.email || undefined,
-    communicationPreference: (p.communicationPreference as any) || 'sms',
+    communicationPreference: (p.communicationPreference as any) || undefined,
     contactLanguage: p.contactLanguage || undefined,
     address: p.address || undefined,
     addressLine1: p.addressLine1 || undefined,
@@ -1613,7 +1682,7 @@ export async function dbGetPatients(userRole?: string, patientMrn?: string): Pro
       }
       const dbPatients = await prisma.patient.findMany({
         where,
-        orderBy: { createdAt: 'desc' }
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }]
       });
       return dbPatients.map(mapDbPatientToPatient);
     } catch (err) {
@@ -2045,6 +2114,25 @@ export async function dbUpdatePatient(
         }
       }
 
+      const expectedUpdatedAt = (updates as any)?.expectedUpdatedAt;
+      if (expectedUpdatedAt) {
+        const expectedDate = new Date(expectedUpdatedAt);
+        if (!isNaN(expectedDate.getTime())) {
+          const whereCheck = isMrn ? { mrn: idOrMrn, updatedAt: expectedDate } : { id: idOrMrn, updatedAt: expectedDate };
+          const resCount = await prisma.patient.updateMany({
+            where: whereCheck,
+            data: prismaData
+          });
+          if (resCount.count === 0) {
+            throw new Error('CONCURRENT_MODIFICATION: Patient record was modified by another workstation. Please refresh before saving.');
+          }
+          const refreshed = await prisma.patient.findUnique({
+            where: isMrn ? { mrn: idOrMrn } : { id: idOrMrn }
+          });
+          return refreshed ? mapDbPatientToPatient(refreshed) : null;
+        }
+      }
+
       const updated = await prisma.patient.update({
         where: isMrn ? { mrn: idOrMrn } : { id: idOrMrn },
         data: prismaData
@@ -2055,9 +2143,15 @@ export async function dbUpdatePatient(
       );
       if (index !== -1) hospitalStore.patients[index] = mapped;
       return mapped;
-    } catch (err) {
+    } catch (err: any) {
+      if (err?.message?.includes('CONCURRENT_MODIFICATION') || process.env.NODE_ENV === 'production') {
+        throw err;
+      }
       console.warn('[Prisma dbUpdatePatient] Warning:', err);
     }
+  }
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('DatabaseUnavailable: Authoritative PostgreSQL persistence required in production.');
   }
 
   const isMrn = idOrMrn.startsWith('SAH-') || idOrMrn.startsWith('MRN-');
@@ -2272,6 +2366,37 @@ export function formatMinutesToTime(totalMins: number): string {
   return `${String(hours12).padStart(2, '0')}:${String(mins).padStart(2, '0')} ${modifier}`;
 }
 
+export const CLINIC_TIMEZONE = 'Asia/Kolkata';
+
+/** Parses an appointment datetime string; naive ISO strings without offset are interpreted in Asia/Kolkata (+05:30). */
+export function parseClinicDateTime(raw: Date | string): Date {
+  if (raw instanceof Date) return raw;
+  const trimmed = String(raw).trim();
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(trimmed)) {
+    return new Date(`${trimmed}+05:30`);
+  }
+  return new Date(trimmed);
+}
+
+/** Computes Asia/Kolkata clinic day bounds in UTC and the canonical YYYY-MM-DDT00:00:00.000Z appointmentDate record. */
+export function getClinicDayBounds(input: Date | string): {
+  clinicDateStr: string;
+  clinicDateRecord: Date;
+  startOfDay: Date;
+  endOfDay: Date;
+} {
+  const trimmed = typeof input === 'string' ? input.trim() : '';
+  const clinicDateStr = /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
+    ? trimmed
+    : parseClinicDateTime(input).toLocaleDateString('en-CA', { timeZone: CLINIC_TIMEZONE });
+  return {
+    clinicDateStr,
+    clinicDateRecord: new Date(`${clinicDateStr}T00:00:00.000Z`),
+    startOfDay: new Date(`${clinicDateStr}T00:00:00.000+05:30`),
+    endOfDay: new Date(`${clinicDateStr}T23:59:59.999+05:30`)
+  };
+}
+
 export async function dbCheckAppointmentConflict(params: {
   practitionerId: string;
   dateTime: Date | string;
@@ -2285,11 +2410,7 @@ export async function dbCheckAppointmentConflict(params: {
   if (!isPrismaConnected) return { hasConflict: false };
 
   const db = params.client || prisma;
-  const aptDate = new Date(params.dateTime);
-  const startOfDay = new Date(aptDate);
-  startOfDay.setUTCHours(0, 0, 0, 0);
-  const endOfDay = new Date(aptDate);
-  endOfDay.setUTCHours(23, 59, 59, 999);
+  const { startOfDay, endOfDay } = getClinicDayBounds(params.dateTime);
 
   const where: any = {
     practitionerId: params.practitionerId,
@@ -2390,12 +2511,9 @@ export async function dbGetAppointments(options: {
     where.patientId = options.patientId;
   }
   if (options.date) {
-    const d = new Date(options.date);
+    const d = parseClinicDateTime(options.date);
     if (!isNaN(d.getTime())) {
-      const startOfDay = new Date(d);
-      startOfDay.setUTCHours(0, 0, 0, 0);
-      const endOfDay = new Date(d);
-      endOfDay.setUTCHours(23, 59, 59, 999);
+      const { startOfDay, endOfDay } = getClinicDayBounds(options.date);
       where.dateTime = { gte: startOfDay, lte: endOfDay };
     }
   }
@@ -2518,9 +2636,9 @@ export async function dbCreateAppointment(
 
   let rawDate = data.dateTime;
   if (!rawDate && data.appointmentDate) {
-    rawDate = `${data.appointmentDate}T09:00:00.000Z`;
+    rawDate = `${data.appointmentDate}T09:00:00+05:30`;
   }
-  const aptDate = rawDate ? new Date(rawDate) : new Date();
+  const aptDate = rawDate ? parseClinicDateTime(rawDate) : new Date();
   if (isNaN(aptDate.getTime())) {
     throw new Error('InvalidDateTime: A valid appointment date and time must be specified.');
   }
@@ -2583,8 +2701,7 @@ export async function dbCreateAppointment(
       ? data.appointmentNumber
       : await generateUniqueAppointmentNumber();
 
-    const startOfDay = new Date(aptDate);
-    startOfDay.setUTCHours(0, 0, 0, 0);
+    const { clinicDateRecord } = getClinicDayBounds(aptDate);
 
     const initialStatus = (data.status || 'scheduled').toLowerCase();
 
@@ -2604,7 +2721,7 @@ export async function dbCreateAppointment(
         doctorName: practitioner.name,
         department: data.department || practitioner.department || 'Outpatient Clinic',
         dateTime: aptDate,
-        appointmentDate: startOfDay,
+        appointmentDate: clinicDateRecord,
         timeSlot,
         durationMinutes,
         scheduledStartTime,
@@ -2702,10 +2819,7 @@ export async function dbCreateWalkInAppointment(
     : null;
 
   const now = new Date();
-  const startOfDay = new Date(now);
-  startOfDay.setUTCHours(0, 0, 0, 0);
-  const endOfDay = new Date(now);
-  endOfDay.setUTCHours(23, 59, 59, 999);
+  const { startOfDay, endOfDay, clinicDateRecord } = getClinicDayBounds(now);
 
   // Compute next deterministic queue position for today
   const maxQueueApt = await prisma.appointment.findFirst({
@@ -2719,7 +2833,7 @@ export async function dbCreateWalkInAppointment(
   const nextQueuePos = (maxQueueApt?.queuePosition || 0) + 1;
 
   const appointmentNumber = await generateUniqueAppointmentNumber();
-  const timeString = now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true });
+  const timeString = now.toLocaleTimeString('en-US', { timeZone: CLINIC_TIMEZONE, hour: '2-digit', minute: '2-digit', hour12: true });
 
   const scheduledStartTime = timeString;
   let scheduledEndTime = data.scheduledEndTime;
@@ -2746,7 +2860,7 @@ export async function dbCreateWalkInAppointment(
       doctorName: practitioner.name,
       department: data.department || practitioner.department || 'Walk-in Intake',
       dateTime: now,
-      appointmentDate: startOfDay,
+      appointmentDate: clinicDateRecord,
       timeSlot: data.timeSlot || timeString,
       durationMinutes,
       scheduledStartTime,
@@ -2789,54 +2903,65 @@ export async function dbCheckInAppointment(
     throw new Error('DatabaseUnavailable: Active PostgreSQL connection is required for patient check-in.');
   }
 
-  const existing = await prisma.appointment.findFirst({
-    where: {
-      OR: [{ id }, { appointmentNumber: id }]
+  const updated = await prisma.$transaction(async (tx) => {
+    const existingLookup = await tx.appointment.findFirst({
+      where: {
+        OR: [{ id }, { appointmentNumber: id }]
+      },
+      select: { id: true }
+    });
+    if (!existingLookup) {
+      throw new Error('AppointmentNotFound: Appointment record not found.');
     }
-  });
-  if (!existing) {
-    throw new Error('AppointmentNotFound: Appointment record not found.');
-  }
 
-  const curStatus = existing.status.toLowerCase();
-  if (curStatus === 'checked_in' || curStatus === 'waiting' || curStatus === 'in_consultation') {
-    throw new Error('AlreadyCheckedIn: Patient has already been checked in for this appointment.');
-  }
-  if (curStatus !== 'scheduled' && curStatus !== 'confirmed') {
-    throw new Error(`InvalidStatusTransition: Cannot check in appointment with status "${existing.status}". Only scheduled or confirmed appointments may be checked in.`);
-  }
-
-  const now = new Date();
-  const startOfDay = new Date(now);
-  startOfDay.setUTCHours(0, 0, 0, 0);
-  const endOfDay = new Date(now);
-  endOfDay.setUTCHours(23, 59, 59, 999);
-
-  // Compute next deterministic queue position for today
-  const maxQueueApt = await prisma.appointment.findFirst({
-    where: {
-      dateTime: { gte: startOfDay, lte: endOfDay },
-      queuePosition: { not: null }
-    },
-    orderBy: { queuePosition: 'desc' },
-    select: { queuePosition: true }
-  });
-  const nextQueuePos = (maxQueueApt?.queuePosition || 0) + 1;
-
-  const updated = await prisma.appointment.update({
-    where: { id: existing.id },
-    data: {
-      status: 'waiting',
-      checkInTime: now,
-      queuePosition: nextQueuePos,
-      receptionNotes: receptionNotes ? (existing.receptionNotes ? `${existing.receptionNotes}\n${receptionNotes}` : receptionNotes) : existing.receptionNotes,
-      updatedById: actor?.id || actor?.name || undefined,
-      updatedByName: actor?.name || undefined
+    // Row-level lock to serialize concurrent check-ins on the same appointment
+    await tx.$executeRaw`SELECT id FROM appointments WHERE id = ${existingLookup.id} FOR UPDATE`;
+    const existing = await tx.appointment.findUnique({ where: { id: existingLookup.id } });
+    if (!existing) {
+      throw new Error('AppointmentNotFound: Appointment record not found.');
     }
+
+    const curStatus = existing.status.toLowerCase();
+    if (curStatus === 'checked_in' || curStatus === 'waiting' || curStatus === 'in_consultation') {
+      throw new Error('AlreadyCheckedIn: Patient has already been checked in for this appointment.');
+    }
+    if (curStatus !== 'scheduled' && curStatus !== 'confirmed') {
+      throw new Error(`InvalidStatusTransition: Cannot check in appointment with status "${existing.status}". Only scheduled or confirmed appointments may be checked in.`);
+    }
+
+    const now = new Date();
+    const queueDateKey = existing.appointmentDate || existing.dateTime.toISOString().slice(0, 10);
+
+    // Date-scoped advisory lock serializes queuePosition assignment across simultaneous
+    // check-ins for different patients on the same appointmentDate without blocking other dates.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'queue:' + queueDateKey}))`;
+
+    // Compute next deterministic queue position for this appointment date
+    const maxQueueApt = await tx.appointment.findFirst({
+      where: {
+        appointmentDate: queueDateKey,
+        queuePosition: { not: null }
+      },
+      orderBy: { queuePosition: 'desc' },
+      select: { queuePosition: true }
+    });
+    const nextQueuePos = (maxQueueApt?.queuePosition || 0) + 1;
+
+    return await tx.appointment.update({
+      where: { id: existing.id },
+      data: {
+        status: 'waiting',
+        checkInTime: now,
+        queuePosition: nextQueuePos,
+        receptionNotes: receptionNotes ? (existing.receptionNotes ? `${existing.receptionNotes}\n${receptionNotes}` : receptionNotes) : existing.receptionNotes,
+        updatedById: actor?.id || actor?.name || undefined,
+        updatedByName: actor?.name || undefined
+      }
+    });
   });
 
   const mapped = mapDbAppointmentToAppointment(updated);
-  const idx = hospitalStore.appointments.findIndex((a) => a.id === existing.id);
+  const idx = hospitalStore.appointments.findIndex((a) => a.id === updated.id);
   if (idx !== -1) hospitalStore.appointments[idx] = mapped;
   return mapped;
 }
@@ -2905,9 +3030,15 @@ export async function dbUpdateAppointmentStatus(
     updateData.checkInTime = now;
   }
 
-  const updated = await prisma.appointment.update({
-    where: { id: existing.id },
+  const updatedCount = await prisma.appointment.updateMany({
+    where: { id: existing.id, status: currentStatus },
     data: updateData
+  });
+  if (updatedCount.count === 0) {
+    throw new Error(`InvalidStatusTransition: Appointment status was concurrently modified by another workstation.`);
+  }
+  const updated = await prisma.appointment.findUniqueOrThrow({
+    where: { id: existing.id }
   });
 
   const mapped = mapDbAppointmentToAppointment(updated);
@@ -3049,11 +3180,7 @@ export async function dbGetReceptionQueue(options: {
     throw new Error('DatabaseUnavailable: Active PostgreSQL connection is required for reception queue.');
   }
 
-  const d = options.date ? new Date(options.date) : new Date();
-  const startOfDay = new Date(d);
-  startOfDay.setUTCHours(0, 0, 0, 0);
-  const endOfDay = new Date(d);
-  endOfDay.setUTCHours(23, 59, 59, 999);
+  const { startOfDay, endOfDay } = getClinicDayBounds(options.date || new Date());
 
   const where: any = {
     dateTime: { gte: startOfDay, lte: endOfDay }
@@ -3474,8 +3601,12 @@ export async function dbCreateConsultation(consultation: Consultation): Promise<
         }
       });
     } catch (err) {
+      if (process.env.NODE_ENV === 'production') throw err;
       console.warn('[Prisma dbCreateConsultation] Warning:', err);
     }
+  }
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('DatabaseUnavailable: Authoritative PostgreSQL persistence required in production.');
   }
   hospitalStore.consultations.unshift(consultation);
   return consultation;
@@ -3587,26 +3718,26 @@ export async function dbGetPrescriptionById(id: string): Promise<Prescription | 
         dispenseHistory: r.dispenseHistory || undefined,
         dispensingRecords: r.dispensingRecords
           ? r.dispensingRecords.map((d) => ({
-              id: d.id,
-              dispenseNumber: d.dispenseNumber,
-              prescriptionId: d.prescriptionId,
-              encounterId: d.encounterId || undefined,
-              patientId: d.patientId || undefined,
-              patientName: d.patientName,
-              mrn: d.mrn,
-              medicationStockId: d.medicationStockId || undefined,
-              drugName: d.drugName,
-              batchNumber: d.batchNumber,
-              expiryDate: d.expiryDate || undefined,
-              quantityDispensed: d.quantityDispensed,
-              dispensedAt: d.dispensedAt.toISOString(),
-              dispensedById: d.dispensedById,
-              dispensedByName: d.dispensedByName,
-              dispensedByRole: d.dispensedByRole,
-              idempotencyKey: d.idempotencyKey || undefined,
-              pharmacyNotes: d.pharmacyNotes || undefined,
-              createdAt: d.createdAt.toISOString()
-            }))
+            id: d.id,
+            dispenseNumber: d.dispenseNumber,
+            prescriptionId: d.prescriptionId,
+            encounterId: d.encounterId || undefined,
+            patientId: d.patientId || undefined,
+            patientName: d.patientName,
+            mrn: d.mrn,
+            medicationStockId: d.medicationStockId || undefined,
+            drugName: d.drugName,
+            batchNumber: d.batchNumber,
+            expiryDate: d.expiryDate || undefined,
+            quantityDispensed: d.quantityDispensed,
+            dispensedAt: d.dispensedAt.toISOString(),
+            dispensedById: d.dispensedById,
+            dispensedByName: d.dispensedByName,
+            dispensedByRole: d.dispensedByRole,
+            idempotencyKey: d.idempotencyKey || undefined,
+            pharmacyNotes: d.pharmacyNotes || undefined,
+            createdAt: d.createdAt.toISOString()
+          }))
           : undefined,
         pharmacyNotes: r.pharmacyNotes || undefined
       };
@@ -3724,8 +3855,12 @@ export async function dbCreatePrescription(prescription: Prescription): Promise<
       prescription.dispensedQuantity = created.dispensedQuantity;
       prescription.remainingQuantity = created.remainingQuantity;
     } catch (err) {
+      if (process.env.NODE_ENV === 'production') throw err;
       console.warn('[Prisma dbCreatePrescription] Warning:', err);
     }
+  }
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('DatabaseUnavailable: Authoritative PostgreSQL persistence required in production.');
   }
   hospitalStore.prescriptions.unshift(prescription);
   return prescription;
@@ -4479,7 +4614,7 @@ export async function dbGetInvoices(filters?: {
 
       const dbInvoices = await prisma.invoice.findMany({
         where,
-        orderBy: { createdAt: 'desc' },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
         include: {
           allocations: true,
           refundRequests: true
@@ -4495,6 +4630,73 @@ export async function dbGetInvoices(filters?: {
   if (filters?.mrn) res = res.filter((i) => i.mrn === filters.mrn);
   if (filters?.status) res = res.filter((i) => i.status === filters.status);
   return res;
+}
+
+export async function dbGetInvoicesPaged(options: {
+  patientId?: string;
+  mrn?: string;
+  status?: string;
+  search?: string;
+  startDate?: string;
+  endDate?: string;
+  page?: number;
+  limit?: number;
+} = {}): Promise<{ invoices: BillInvoice[]; total: number; page: number; limit: number; totalPages: number }> {
+  const page = Math.max(1, Number(options.page) || 1);
+  const limit = Math.min(200, Math.max(1, Number(options.limit) || 50));
+  const skip = (page - 1) * limit;
+
+  if (!isPrismaConnected) {
+    const all = await dbGetInvoices(options);
+    const total = all.length;
+    return {
+      invoices: all.slice(skip, skip + limit),
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit) || 1
+    };
+  }
+
+  const where: Prisma.InvoiceWhereInput = {};
+  if (options.patientId) where.patientId = options.patientId;
+  if (options.mrn) where.mrn = options.mrn;
+  if (options.status && options.status !== 'all') where.status = options.status;
+  if (options.startDate || options.endDate) {
+    where.createdAt = {};
+    if (options.startDate) where.createdAt.gte = new Date(options.startDate);
+    if (options.endDate) where.createdAt.lte = new Date(options.endDate);
+  }
+  if (options.search?.trim()) {
+    const q = options.search.trim();
+    where.OR = [
+      { invoiceNumber: { contains: q, mode: 'insensitive' } },
+      { patientName: { contains: q, mode: 'insensitive' } },
+      { mrn: { contains: q, mode: 'insensitive' } }
+    ];
+  }
+
+  const [total, rows] = await Promise.all([
+    prisma.invoice.count({ where }),
+    prisma.invoice.findMany({
+      where,
+      skip,
+      take: limit,
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      include: {
+        allocations: true,
+        refundRequests: true
+      }
+    })
+  ]);
+
+  return {
+    invoices: rows.map(mapPrismaInvoiceToDomain),
+    total,
+    page,
+    limit,
+    totalPages: Math.ceil(total / limit) || 1
+  };
 }
 
 export async function dbGetInvoiceById(id: string): Promise<BillInvoice | null> {
@@ -6356,8 +6558,12 @@ export async function dbCreateLabOrder(labOrder: LabOrder): Promise<LabOrder> {
         }
       });
     } catch (err) {
+      if (process.env.NODE_ENV === 'production') throw err;
       console.warn('[Prisma dbCreateLabOrder] Warning:', err);
     }
+  }
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('DatabaseUnavailable: Authoritative PostgreSQL persistence required in production.');
   }
   hospitalStore.labOrders.unshift(labOrder);
   return labOrder;
@@ -6403,12 +6609,74 @@ export async function dbUpdateLabOrder(labOrder: LabOrder): Promise<LabOrder> {
 // AUDIT LOG
 // ------------------------------------------------------------------------------
 
+export async function dbGetAuditLogsPaged(options: {
+  page?: number;
+  limit?: number;
+  category?: string;
+  search?: string;
+} = {}): Promise<{ logs: ClinicalAuditLog[]; total: number; page: number; limit: number; totalPages: number }> {
+  const page = Math.max(1, Number(options.page) || 1);
+  const limit = Math.min(200, Math.max(1, Number(options.limit) || 50));
+  const skip = (page - 1) * limit;
+
+  if (isPrismaConnected) {
+    const where: Prisma.AuditLogWhereInput = {};
+    if (options.category && options.category !== 'all') {
+      where.category = options.category;
+    }
+    if (options.search?.trim()) {
+      const q = options.search.trim();
+      where.OR = [
+        { actor: { contains: q, mode: 'insensitive' } },
+        { action: { contains: q, mode: 'insensitive' } },
+        { details: { contains: q, mode: 'insensitive' } },
+        { patientMrn: { contains: q, mode: 'insensitive' } }
+      ];
+    }
+
+    const [total, dbLogs] = await Promise.all([
+      prisma.auditLog.count({ where }),
+      prisma.auditLog.findMany({
+        where,
+        skip,
+        take: limit,
+        orderBy: [{ timestamp: 'desc' }, { id: 'desc' }]
+      })
+    ]);
+
+    return {
+      logs: dbLogs.map((l) => ({
+        id: l.id,
+        timestamp: l.timestamp.toISOString(),
+        actor: l.actor,
+        role: l.role,
+        category: l.category as AuditCategory,
+        action: l.action,
+        patientMrn: l.patientMrn || undefined,
+        details: l.details
+      })),
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit) || 1
+    };
+  }
+
+  const all = [...hospitalStore.auditLogs];
+  return {
+    logs: all.slice(skip, skip + limit),
+    total: all.length,
+    page,
+    limit,
+    totalPages: Math.ceil(all.length / limit) || 1
+  };
+}
+
 export async function dbGetAuditLogs(): Promise<ClinicalAuditLog[]> {
   if (isPrismaConnected) {
     try {
       const dbLogs = await prisma.auditLog.findMany({
-        orderBy: { timestamp: 'desc' },
-        take: 200
+        orderBy: [{ timestamp: 'desc' }, { id: 'desc' }]
       });
       return dbLogs.map((l) => ({
         id: l.id,
@@ -7113,7 +7381,7 @@ export async function dbUpdateStaffMember(
         if (rawRec?.notes) {
           existingRawNotes = rawRec.notes;
         }
-      } catch {}
+      } catch { }
     }
     safeData.notes = mergeStaffNotesWithCredentials(existingRawNotes, updates.notes);
   }
@@ -7132,7 +7400,7 @@ export async function dbUpdateStaffMember(
             ...(safeData.name && { name: safeData.name }),
             ...(safeData.department && { department: safeData.department })
           }
-        }).catch(() => {});
+        }).catch(() => { });
       }
       return s;
     });
@@ -7213,11 +7481,15 @@ export async function dbChangeStaffRole(
       if (staff.userId) {
         await tx.user.update({
           where: { id: staff.userId },
-          data: { role: validRole }
+          data: { role: validRole, sessionInvalidBefore: new Date() }
         });
       }
       return s;
     });
+
+    if (staff.userId) {
+      await dbRevokeAllUserSessions(staff.userId, 'role_changed');
+    }
 
     await dbLogAudit(
       actor.name,
@@ -7300,6 +7572,10 @@ export async function dbSuspendStaff(
       return s;
     });
 
+    if (staff.userId) {
+      await dbRevokeAllUserSessions(staff.userId, 'account_suspended');
+    }
+
     await dbLogAudit(
       actor.name,
       actor.role,
@@ -7364,6 +7640,10 @@ export async function dbReactivateStaff(
       }
       return s;
     });
+
+    if (staff.userId) {
+      await dbRevokeAllUserSessions(staff.userId, 'account_reactivated_clean_slate');
+    }
 
     await dbLogAudit(
       actor.name,
@@ -7440,6 +7720,10 @@ export async function dbArchiveStaff(
       return s;
     });
 
+    if (staff.userId) {
+      await dbRevokeAllUserSessions(staff.userId, 'account_archived');
+    }
+
     await dbLogAudit(
       actor.name,
       actor.role,
@@ -7508,7 +7792,7 @@ export async function dbRegenerateActivationPin(
             pinExpiresAt,
             pinAttempts: 0
           }
-        }).catch(() => {});
+        }).catch(() => { });
       } else {
         await tx.user.updateMany({
           where: { email: staff.email.toLowerCase().trim() },
@@ -7518,7 +7802,7 @@ export async function dbRegenerateActivationPin(
             pinExpiresAt,
             pinAttempts: 0
           }
-        }).catch(() => {});
+        }).catch(() => { });
       }
     });
 
@@ -7680,7 +7964,7 @@ export function parsePractitionerCredentials(staff: any, user?: any): Practition
     try {
       const parsed = JSON.parse(rawNotes);
       credMeta = parsed.credentials || {};
-    } catch {}
+    } catch { }
   }
 
   const qualification = staff?.qualification?.trim() || null;
@@ -8815,9 +9099,9 @@ export async function dbReceiveStock(
   // Pharmacists receiving inventory cannot configure or alter medication selling prices.
   const unitPrice =
     actor.role === 'SUPER_ADMIN' &&
-    data.unitPrice !== null &&
-    data.unitPrice !== undefined &&
-    !isNaN(Number(data.unitPrice))
+      data.unitPrice !== null &&
+      data.unitPrice !== undefined &&
+      !isNaN(Number(data.unitPrice))
       ? Number(data.unitPrice)
       : null;
 
@@ -9093,6 +9377,8 @@ export async function dbAdjustStock(
 
   if (isPrismaConnected) {
     return await prisma.$transaction(async (tx) => {
+      // Row-level lock to serialize concurrent stock adjustments and prevent lost updates
+      await tx.$executeRaw`SELECT id FROM medication_stock WHERE id = ${data.stockId} FOR UPDATE`;
       const stock = await tx.medicationStock.findUnique({ where: { id: data.stockId } });
       if (!stock) {
         throw new Error('STOCK_NOT_FOUND: Medication stock record not found.');
@@ -12337,4 +12623,189 @@ export async function dbGetOverviewMetrics(): Promise<HospitalOverviewMetrics> {
 
 // Re-export Phase 7 Ayurvedic Therapy & Panchakarma Services
 export * from './phase7Service.ts';
+
+// ==========================================
+// SERVER-SIDE SESSION LIFECYCLE & TRIGGER READINESS
+// ==========================================
+export async function dbCreateUserSession(userId: string, expiresInSeconds: number = 86400 * 7): Promise<string | undefined> {
+  if (!isPrismaConnected) return undefined;
+  try {
+    const expiresAt = new Date(Date.now() + expiresInSeconds * 1000);
+    const sess = await prisma.userSession.create({
+      data: { userId, expiresAt }
+    });
+    return sess.id;
+  } catch (err: any) {
+    if (process.env.NODE_ENV === 'production') throw err;
+    console.warn('[UserSession] Failed to create DB session:', err?.message);
+    return undefined;
+  }
+}
+
+export async function dbRevokeSession(sessionId: string, reason: string = 'user_logout'): Promise<void> {
+  if (!isPrismaConnected || !sessionId) return;
+  try {
+    await prisma.userSession.updateMany({
+      where: { id: sessionId, revokedAt: null },
+      data: { revokedAt: new Date(), revokedReason: reason }
+    });
+  } catch (err: any) {
+    console.warn('[UserSession] Failed to revoke session:', err?.message);
+  }
+}
+
+export async function dbRevokeAllUserSessions(userId: string, reason: string = 'security_invalidation'): Promise<void> {
+  if (!isPrismaConnected || !userId) return;
+  const now = new Date();
+  try {
+    await prisma.$transaction([
+      prisma.user.update({
+        where: { id: userId },
+        data: { sessionInvalidBefore: now }
+      }),
+      prisma.userSession.updateMany({
+        where: { userId, revokedAt: null },
+        data: { revokedAt: now, revokedReason: reason }
+      })
+    ]);
+  } catch (err: any) {
+    console.warn('[UserSession] Failed to revoke all user sessions:', err?.message);
+  }
+}
+
+export async function dbChangeUserPassword(
+  userId: string,
+  currentPassword: string,
+  newPassword: string
+): Promise<{ success: boolean; error?: string; token?: string }> {
+  if (!isPrismaConnected) {
+    return { success: false, error: 'Database connection unavailable for password change.' };
+  }
+  if (!userId || !currentPassword || !newPassword) {
+    return { success: false, error: 'Current password and new password are required.' };
+  }
+  if (newPassword.length < 8) {
+    return { success: false, error: 'New password must be at least 8 characters long.' };
+  }
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { id: true, email: true, role: true, status: true, passwordHash: true, name: true }
+  });
+  if (!user || user.status !== 'active') {
+    return { success: false, error: 'Active user account not found.' };
+  }
+  if (!user.passwordHash || !bcrypt.compareSync(currentPassword, user.passwordHash)) {
+    return { success: false, error: 'Current password is incorrect.' };
+  }
+
+  const newHash = bcrypt.hashSync(newPassword, 10);
+  const now = new Date();
+  await prisma.$transaction([
+    prisma.user.update({
+      where: { id: user.id },
+      data: { passwordHash: newHash, sessionInvalidBefore: now }
+    }),
+    prisma.userSession.updateMany({
+      where: { userId: user.id, revokedAt: null },
+      data: { revokedAt: now, revokedReason: 'password_changed' }
+    })
+  ]);
+
+  const jti = await dbCreateUserSession(user.id);
+  const newToken = generateSessionToken({
+    userId: user.id,
+    email: user.email,
+    role: user.role as UserRole,
+    name: user.name,
+    jti
+  });
+
+  await dbLogAudit(
+    user.name,
+    user.role,
+    'PASSWORD_CHANGED',
+    'security',
+    `Password updated and all prior sessions revoked for ${user.email}`
+  );
+
+  return { success: true, token: newToken };
+}
+
+let cachedTriggerReadiness: { ready: boolean; checkedAt: number } | null = null;
+
+const EXPECTED_SYNC_TRIGGERS: ReadonlyArray<readonly [string, string]> = [
+  ['trg_sync_patients', 'patients'],
+  ['trg_sync_appointments', 'appointments'],
+  ['trg_sync_consultations', 'consultations'],
+  ['trg_sync_clinical_encounters', 'clinical_encounters'],
+  ['trg_sync_treatment_plans', 'treatment_plans'],
+  ['trg_sync_panchakarma_courses', 'panchakarma_courses'],
+  ['trg_sync_therapy_sessions', 'therapy_sessions'],
+  ['trg_sync_prescriptions', 'prescriptions'],
+  ['trg_sync_dispensing_records', 'dispensing_records'],
+  ['trg_sync_medication_stock', 'medication_stock'],
+  ['trg_sync_stock_movements', 'stock_movements'],
+  ['trg_sync_lab_orders', 'lab_orders'],
+  ['trg_sync_invoices', 'invoices'],
+  ['trg_sync_payments', 'payments'],
+  ['trg_sync_payment_allocations', 'payment_allocations'],
+  ['trg_sync_refund_requests', 'refund_requests'],
+  ['trg_sync_refund_ledger_entries', 'refund_ledger_entries'],
+  ['trg_sync_hospital_tariffs', 'hospital_tariffs'],
+  ['trg_sync_staff_members', 'staff_members'],
+  ['trg_sync_users', 'users'],
+  ['trg_sync_departments', 'departments'],
+  ['trg_sync_audit_logs', 'audit_logs']
+];
+
+export async function dbCheckSyncTriggersReady(forceRefresh: boolean = false): Promise<boolean> {
+  if (!isPrismaConnected) return false;
+  if (!forceRefresh && cachedTriggerReadiness && Date.now() - cachedTriggerReadiness.checkedAt < 30_000) {
+    return cachedTriggerReadiness.ready;
+  }
+  try {
+    const syncRows = await prisma.syncVersion.findMany({ take: 1, select: { domain: true } });
+    if (!Array.isArray(syncRows)) {
+      cachedTriggerReadiness = { ready: false, checkedAt: Date.now() };
+      return false;
+    }
+    const triggers: Array<{ tgname: string; tablename: string }> = await prisma.$queryRaw`
+      SELECT t.tgname, c.relname AS tablename
+      FROM pg_trigger t
+      JOIN pg_class c ON c.oid = t.tgrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      JOIN pg_proc p ON p.oid = t.tgfoid
+      WHERE n.nspname = 'public'
+        AND p.proname = 'bump_sync_domain'
+        AND t.tgenabled = 'O'
+    `;
+    const activeSet = new Set(triggers.map((r) => `${r.tgname}:${r.tablename}`));
+    const ready = EXPECTED_SYNC_TRIGGERS.every(([tg, tbl]) => activeSet.has(`${tg}:${tbl}`));
+    cachedTriggerReadiness = { ready, checkedAt: Date.now() };
+    return ready;
+  } catch {
+    cachedTriggerReadiness = { ready: false, checkedAt: Date.now() };
+    return false;
+  }
+}
+
+// ==========================================
+// MULTI-WORKSTATION DOMAIN SYNC VERSIONING
+// ==========================================
+export async function dbGetSyncVersions(): Promise<Record<string, number> | null> {
+  if (!isPrismaConnected) return null;
+  try {
+    const rows = await prisma.syncVersion.findMany({
+      select: { domain: true, version: true }
+    });
+    const map: Record<string, number> = {};
+    for (const r of rows) {
+      map[r.domain] = r.version;
+    }
+    return map;
+  } catch (err: any) {
+    console.error('[SyncVersion] Failed to query sync_versions ledger:', err?.message);
+    return null;
+  }
+}
 

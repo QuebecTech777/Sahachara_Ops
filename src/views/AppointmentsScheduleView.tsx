@@ -81,7 +81,14 @@ export const AppointmentsScheduleView: React.FC<AppointmentsScheduleViewProps> =
   const [quickCheckInSearch, setQuickCheckInSearch] = useState('');
   const [checkInNotes, setCheckInNotes] = useState('');
 
-  const todayStr = useMemo(() => new Date().toISOString().split('T')[0], []);
+  const todayStr = useMemo(() => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }), []);
+
+  const getClinicAppointmentDate = (a: Appointment): string => {
+    if (a.appointmentDate) return a.appointmentDate.split('T')[0];
+    if (!a.dateTime) return '';
+    const d = new Date(a.dateTime);
+    return isNaN(d.getTime()) ? a.dateTime.split('T')[0] : d.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  };
   const isClinician = currentUserRole === 'DOCTOR' || currentUserRole === 'VAIDYA';
 
   // Fetch live queue & dashboard metrics
@@ -247,7 +254,7 @@ export const AppointmentsScheduleView: React.FC<AppointmentsScheduleViewProps> =
   // Candidates for Quick Check-In (today's scheduled or confirmed appointments not yet checked in)
   const checkInCandidates = useMemo(() => {
     return appointments.filter((a) => {
-      const aDate = a.appointmentDate || a.dateTime?.split('T')[0];
+      const aDate = getClinicAppointmentDate(a);
       const isToday = aDate === todayStr;
       const isEligibleStatus = a.status === 'scheduled' || a.status === 'confirmed';
       if (!isToday || !isEligibleStatus) return false;
@@ -266,7 +273,7 @@ export const AppointmentsScheduleView: React.FC<AppointmentsScheduleViewProps> =
   // Filtered Appointments for Directory
   const filteredAppointments = useMemo(() => {
     return appointments.filter((a) => {
-      const aDate = a.appointmentDate || a.dateTime?.split('T')[0];
+      const aDate = getClinicAppointmentDate(a);
 
       // Date Filter
       if (dateFilter === 'today' && aDate !== todayStr) return false;
@@ -361,7 +368,7 @@ export const AppointmentsScheduleView: React.FC<AppointmentsScheduleViewProps> =
       render: (a) => (
         <div className="font-mono text-xs">
           <div className="font-semibold text-[#161616]">
-            {a.appointmentDate || a.dateTime?.split('T')[0]}
+            {getClinicAppointmentDate(a)}
           </div>
           <div className="text-[#0f62fe] font-medium">
             {a.timeSlot}

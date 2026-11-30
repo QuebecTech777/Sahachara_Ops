@@ -86,11 +86,51 @@ import {
   INITIAL_TARIFFS
 } from '../data/seedData';
 
-type Listener = () => void;
+export type DataDomain =
+  | 'overview'
+  | 'patients'
+  | 'doctors'
+  | 'staff'
+  | 'appointments'
+  | 'prescriptions'
+  | 'stock'
+  | 'stock_movements'
+  | 'labs'
+  | 'invoices'
+  | 'audit'
+  | 'consultations'
+  | 'treatments'
+  | 'panchakarma'
+  | 'tariffs'
+  | 'all';
+
+export type BackendReadinessStatus = 'idle' | 'checking' | 'waking' | 'ready' | 'error';
+
+type Listener = (domains?: DataDomain[]) => void;
 const listeners: Set<Listener> = new Set();
 
-function notifyListeners() {
-  listeners.forEach((fn) => fn());
+const syncChannel: BroadcastChannel | null =
+  typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('sahachara_ops_sync') : null;
+
+function notifyListeners(domains?: DataDomain[], broadcast: boolean = true) {
+  listeners.forEach((fn) => fn(domains));
+  if (broadcast && syncChannel) {
+    try {
+      const userId = typeof localStorage !== 'undefined' ? localStorage.getItem('current_user_id') || '' : '';
+      syncChannel.postMessage({ type: 'invalidate', domains, userId, timestamp: Date.now() });
+    } catch { }
+  }
+}
+
+if (syncChannel) {
+  syncChannel.onmessage = (event) => {
+    const msg = event?.data;
+    if (msg?.type === 'invalidate') {
+      listeners.forEach((fn) => fn(msg.domains));
+    } else if (msg?.type === 'logout') {
+      listeners.forEach((fn) => fn(['all']));
+    }
+  };
 }
 
 // Live in-memory data cache directly synced with backend database & Prisma (zero localStorage)
@@ -157,9 +197,179 @@ class HospitalApiClient {
   private localStaff: StaffMember[] = loadOr('staff', INITIAL_STAFF);
   private localTariffs: HospitalTariff[] = loadOr('tariffs', INITIAL_TARIFFS);
   private currentUserId: string = loadOr('current_user_id', '');
+  private sessionGeneration: number = 0;
+  private inFlightGets: Map<string, Promise<any>> = new Map();
+  private refCache: Map<string, { data: any; expiresAt: number }> = new Map();
+  private readinessPromise: Promise<{ ready: boolean; status: BackendReadinessStatus; error?: string }> | null = null;
+  private readinessStatus: BackendReadinessStatus = 'idle';
 
   constructor() {
-    this.init().catch(() => { });
+    // Eager 13-endpoint init() removed to prevent login/boot request storms.
+    // Workspaces fetch only their required domain data on demand.
+  }
+
+  getSessionGeneration(): number {
+    return this.sessionGeneration;
+  }
+
+  getReadinessStatus(): BackendReadinessStatus {
+    return this.readinessStatus;
+  }
+
+  /**
+   * Deduplicated, bounded exponential backoff readiness check for Render Free cold starts.
+   * Covers 50-75s cold-start windows without continuous idle pinging.
+   */
+  async checkBackendReadiness(
+    onStatusChange?: (status: BackendReadinessStatus, attempt: number) => void
+  ): Promise<{ ready: boolean; status: BackendReadinessStatus; error?: string }> {
+    if (this.readinessPromise) {
+      return this.readinessPromise;
+    }
+
+    const maxAttempts = 7;
+    const backoffDelaysMs = [2000, 4000, 6000, 8000, 12000, 15000];
+
+    this.readinessPromise = (async () => {
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const nextStatus: BackendReadinessStatus = attempt === 1 ? 'checking' : 'waking';
+        this.readinessStatus = nextStatus;
+        onStatusChange?.(nextStatus, attempt);
+
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timeoutId = controller ? setTimeout(() => controller.abort(), 12000) : null;
+
+        try {
+          const healthUrl = API_BASE ? `${API_BASE}/health` : '/health';
+          const res = await nativeFetch(healthUrl, {
+            method: 'GET',
+            headers: { Accept: 'application/json' },
+            signal: controller?.signal
+          });
+          if (timeoutId) clearTimeout(timeoutId);
+
+          if (res.ok) {
+            this.readinessStatus = 'ready';
+            onStatusChange?.('ready', attempt);
+            return { ready: true, status: 'ready' as BackendReadinessStatus };
+          }
+        } catch {
+          if (timeoutId) clearTimeout(timeoutId);
+        }
+
+        if (attempt < maxAttempts) {
+          const delay = backoffDelaysMs[attempt - 1] || 15000;
+          await new Promise((r) => setTimeout(r, delay));
+        }
+      }
+
+      this.readinessStatus = 'error';
+      onStatusChange?.('error', maxAttempts);
+      return {
+        ready: false,
+        status: 'error' as BackendReadinessStatus,
+        error: 'Clinical backend server is taking longer than expected to wake up. Please retry.'
+      };
+    })().finally(() => {
+      this.readinessPromise = null;
+    });
+
+    return this.readinessPromise;
+  }
+
+  /**
+   * Lightweight role-filtered sync version check for cross-workstation synchronization.
+   */
+  async fetchSyncVersions(signal?: AbortSignal): Promise<{
+    success: boolean;
+    versions?: Record<string, number>;
+    isUnauthorized?: boolean;
+    isServerUnavailable?: boolean;
+    isRateLimited?: boolean;
+    retryAfterSeconds?: number;
+  }> {
+    try {
+      const res = await fetch('/api/sync/versions', {
+        method: 'GET',
+        headers: this.getAuthHeaders(),
+        signal
+      });
+      if (res.status === 401 || res.status === 403) {
+        return { success: false, isUnauthorized: true };
+      }
+      if (res.status === 429) {
+        const retryHdr = Number(res.headers.get('Retry-After'));
+        return {
+          success: false,
+          isRateLimited: true,
+          retryAfterSeconds: Number.isFinite(retryHdr) && retryHdr > 0 ? retryHdr : 15
+        };
+      }
+      if (!res.ok) {
+        return { success: false, isServerUnavailable: res.status >= 500 };
+      }
+      const data = await res.json().catch(() => null);
+      if (data?.success && data.versions) {
+        return { success: true, versions: data.versions };
+      }
+      return { success: false, isServerUnavailable: true };
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        return { success: false };
+      }
+      return { success: false, isServerUnavailable: true };
+    }
+  }
+
+  invalidateRefCache(prefix?: string): void {
+    if (!prefix) {
+      this.refCache.clear();
+      return;
+    }
+    for (const k of this.refCache.keys()) {
+      if (k.includes(`:${prefix}`)) {
+        this.refCache.delete(k);
+      }
+    }
+  }
+
+  /**
+   * Deduplicates concurrent identical GET requests, isolates caches by session userId,
+   * and discards stale responses if the authenticated session changed mid-flight.
+   */
+  private async dedupedGet<T>(key: string, fetcher: () => Promise<T>, ttlMs: number = 0): Promise<T> {
+    const capturedUserId = this.currentUserId || 'anon';
+    const capturedGen = this.sessionGeneration;
+    const scopedKey = `${capturedUserId}:${capturedGen}:${key}`;
+
+    if (ttlMs > 0) {
+      const cached = this.refCache.get(scopedKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        return cached.data as T;
+      }
+    }
+
+    const existing = this.inFlightGets.get(scopedKey);
+    if (existing) {
+      return existing as Promise<T>;
+    }
+
+    const promise = fetcher()
+      .then((result) => {
+        if (this.sessionGeneration !== capturedGen) {
+          throw new Error('STALE_SESSION_RESPONSE');
+        }
+        if (ttlMs > 0) {
+          this.refCache.set(scopedKey, { data: result, expiresAt: Date.now() + ttlMs });
+        }
+        return result;
+      })
+      .finally(() => {
+        this.inFlightGets.delete(scopedKey);
+      });
+
+    this.inFlightGets.set(scopedKey, promise);
+    return promise;
   }
 
   async init(): Promise<void> {
@@ -295,14 +505,33 @@ class HospitalApiClient {
     }
   }
 
-  async login(email: string, password?: string): Promise<{ success: boolean; user?: AppUser; error?: string }> {
+  async login(email: string, password?: string): Promise<{
+    success: boolean;
+    user?: AppUser;
+    error?: string;
+    isServerWaking?: boolean;
+  }> {
     try {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password })
       });
-      const data = await res.json();
+      if (res.status === 502 || res.status === 503 || res.status === 504) {
+        return {
+          success: false,
+          isServerWaking: true,
+          error: 'Clinical backend server is currently waking up. Please wait a moment and try again.'
+        };
+      }
+      const data = await res.json().catch(() => null);
+      if (!data) {
+        return {
+          success: false,
+          isServerWaking: !res.ok,
+          error: `Unexpected server response (HTTP ${res.status}). Please retry.`
+        };
+      }
       if (data.success && data.user) {
         if (data.token && typeof localStorage !== 'undefined') {
           localStorage.setItem('sahachara_auth_token', data.token);
@@ -315,14 +544,21 @@ class HospitalApiClient {
           this.localUsers.push(data.user);
         }
         this.currentUserId = data.user.id;
+        this.sessionGeneration++;
+        this.inFlightGets.clear();
+        this.refCache.clear();
+        this.readinessStatus = 'ready';
         save('current_user_id', data.user.id);
         save('users', this.localUsers);
-        notifyListeners();
         return { success: true, user: data.user };
       }
-      return { success: false, error: data.error || data.message || 'Login failed' };
+      return { success: false, error: data.error || data.message || 'Invalid credentials or inactive account.' };
     } catch (err: any) {
-      return { success: false, error: err.message || 'Connection error' };
+      return {
+        success: false,
+        isServerWaking: true,
+        error: err.message || 'Unable to reach clinical server. The server may still be starting up.'
+      };
     }
   }
 
@@ -370,11 +606,17 @@ class HospitalApiClient {
   }
 
   // Session Verification & Lifecycle
-  async verifySession(tokenOverride?: string): Promise<{ success: boolean; user?: AppUser; error?: string }> {
+  async verifySession(tokenOverride?: string): Promise<{
+    success: boolean;
+    user?: AppUser;
+    error?: string;
+    isUnauthorized?: boolean;
+    isServerUnavailable?: boolean;
+  }> {
     try {
       const token = tokenOverride || (typeof localStorage !== 'undefined' ? localStorage.getItem('sahachara_auth_token') : null);
       if (!token) {
-        return { success: false, error: 'No active session token' };
+        return { success: false, error: 'No active session token', isUnauthorized: true };
       }
       const res = await fetch('/api/auth/verify', {
         method: 'GET',
@@ -385,7 +627,14 @@ class HospitalApiClient {
       });
       if (!res.ok) {
         const errorJson = await res.json().catch(() => ({}));
-        return { success: false, error: errorJson.message || `Session verification failed (HTTP ${res.status})` };
+        const isUnauthorized = res.status === 401 || res.status === 403;
+        const isServerUnavailable = res.status >= 500;
+        return {
+          success: false,
+          error: errorJson.message || `Session verification failed (HTTP ${res.status})`,
+          isUnauthorized,
+          isServerUnavailable
+        };
       }
       const data = await res.json();
       if (data.success && data.user) {
@@ -401,23 +650,45 @@ class HospitalApiClient {
           }
           save('users', this.localUsers);
         }
-        notifyListeners();
+        this.readinessStatus = 'ready';
         return { success: true, user: data.user };
       }
-      return { success: false, error: data.error || data.message || 'Session verification failed' };
+      return { success: false, error: data.error || data.message || 'Session verification failed', isUnauthorized: true };
     } catch (err: any) {
-      return { success: false, error: err.message || 'Network error during session verification' };
+      return {
+        success: false,
+        error: err.message || 'Network error during session verification',
+        isServerUnavailable: true
+      };
     }
   }
 
   logout(): void {
+    const token = typeof localStorage !== 'undefined' ? localStorage.getItem('sahachara_auth_token') : null;
+    if (token) {
+      // Best-effort server-side session revocation before clearing client state
+      fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        }
+      }).catch(() => {});
+    }
     if (typeof localStorage !== 'undefined') {
       localStorage.removeItem('sahachara_auth_token');
       localStorage.setItem('sahachara.auth.session', 'false');
       localStorage.removeItem('current_user_id');
     }
     this.currentUserId = '';
-    notifyListeners();
+    this.sessionGeneration++;
+    this.inFlightGets.clear();
+    this.refCache.clear();
+    Object.keys(inMemoryStore).forEach((k) => delete inMemoryStore[k]);
+    if (syncChannel) {
+      try { syncChannel.postMessage({ type: 'logout' }); } catch {}
+    }
+    notifyListeners(undefined, false);
   }
 
   // Current User & RBAC Management
@@ -475,20 +746,22 @@ class HospitalApiClient {
   }
 
   async fetchTariffs(includeInactive: boolean = true): Promise<HospitalTariff[]> {
-    try {
-      const url = includeInactive ? '/api/tariffs?includeInactive=true' : '/api/tariffs';
-      const res = await fetch(url, { headers: this.getAuthHeaders() });
-      if (res.ok) {
-        const json = await res.json();
-        if (json.success && Array.isArray(json.data)) {
-          this.localTariffs = json.data;
-          save('tariffs', this.localTariffs);
-          notifyListeners();
-          return json.data;
+    const key = `tariffs:${includeInactive}`;
+    return this.dedupedGet(key, async () => {
+      try {
+        const url = includeInactive ? '/api/tariffs?includeInactive=true' : '/api/tariffs';
+        const res = await fetch(url, { headers: this.getAuthHeaders() });
+        if (res.ok) {
+          const json = await res.json();
+          if (json.success && Array.isArray(json.data)) {
+            this.localTariffs = json.data;
+            save('tariffs', this.localTariffs);
+            return json.data;
+          }
         }
-      }
-    } catch { }
-    return this.localTariffs;
+      } catch { }
+      return this.localTariffs;
+    }, 60_000);
   }
 
   async getTariffById(id: string): Promise<HospitalTariff | null> {
@@ -517,7 +790,9 @@ class HospitalApiClient {
     if (!res.ok || !json.success) {
       throw new Error(json.error || json.message || 'Failed to create service');
     }
+    this.invalidateRefCache('tariffs');
     await this.fetchTariffs(true);
+    notifyListeners(['tariffs', 'invoices']);
     return json.data;
   }
 
@@ -534,7 +809,9 @@ class HospitalApiClient {
     if (!res.ok || !json.success) {
       throw new Error(json.error || json.message || 'Failed to update service');
     }
+    this.invalidateRefCache('tariffs');
     await this.fetchTariffs(true);
+    notifyListeners(['tariffs', 'invoices']);
     return json.data;
   }
 
@@ -557,7 +834,9 @@ class HospitalApiClient {
     if (!res.ok || !json.success) {
       throw new Error(json.error || json.message || 'Failed to configure tariff rate');
     }
+    this.invalidateRefCache('tariffs');
     await this.fetchTariffs(true);
+    notifyListeners(['tariffs', 'invoices']);
     return json.data;
   }
 
@@ -574,7 +853,9 @@ class HospitalApiClient {
     if (!res.ok || !json.success) {
       throw new Error(json.error || json.message || 'Failed to toggle tariff status');
     }
+    this.invalidateRefCache('tariffs');
     await this.fetchTariffs(true);
+    notifyListeners(['tariffs', 'invoices']);
     return json.data;
   }
 
@@ -647,7 +928,7 @@ class HospitalApiClient {
     limit?: number;
     sortBy?: string;
     sortOrder?: 'asc' | 'desc';
-  }): Promise<{ patients: Patient[]; total: number; page: number; limit: number; totalPages: number }> {
+  }, signal?: AbortSignal): Promise<{ patients: Patient[]; total: number; page: number; limit: number; totalPages: number }> {
     const params = new URLSearchParams();
     if (options.search) params.set('search', options.search);
     if (options.status) params.set('status', options.status);
@@ -659,7 +940,8 @@ class HospitalApiClient {
 
     try {
       const res = await fetch(`/api/patients?${params.toString()}`, {
-        headers: this.getAuthHeaders()
+        headers: this.getAuthHeaders(),
+        signal
       });
       if (res.ok) {
         const json = await res.json();
@@ -789,7 +1071,7 @@ class HospitalApiClient {
     if (json.success && json.data) {
       this.localPatients.unshift(json.data);
       save('patients', this.localPatients);
-      notifyListeners();
+      notifyListeners(['patients', 'overview']);
       return json.data;
     }
 
@@ -819,7 +1101,7 @@ class HospitalApiClient {
       const idx = this.localPatients.findIndex((p) => p.id === id || p.mrn === id);
       if (idx !== -1) this.localPatients[idx] = json.data;
       save('patients', this.localPatients);
-      notifyListeners();
+      notifyListeners(['patients', 'overview']);
       return json.data;
     }
 
@@ -868,7 +1150,7 @@ class HospitalApiClient {
         this.localPatients[idx].deletedAt = new Date().toISOString();
       }
       save('patients', this.localPatients);
-      notifyListeners();
+      notifyListeners(['patients', 'overview']);
     }
 
     return {
@@ -937,7 +1219,7 @@ class HospitalApiClient {
     if (json.success && json.data) {
       this.localAppointments.unshift(json.data);
       save('appointments', this.localAppointments);
-      notifyListeners();
+      notifyListeners(['appointments', 'overview']);
       return json.data;
     }
 
@@ -974,7 +1256,7 @@ class HospitalApiClient {
     if (json.success && json.data) {
       this.localAppointments.unshift(json.data);
       save('appointments', this.localAppointments);
-      notifyListeners();
+      notifyListeners(['appointments', 'overview']);
       return json.data;
     }
 
@@ -1007,7 +1289,7 @@ class HospitalApiClient {
         this.localAppointments.unshift(json.data);
       }
       save('appointments', this.localAppointments);
-      notifyListeners();
+      notifyListeners(['appointments', 'overview']);
       return json.data;
     }
 
@@ -1041,7 +1323,7 @@ class HospitalApiClient {
       const idx = this.localAppointments.findIndex((a) => a.id === id || a.appointmentNumber === id);
       if (idx !== -1) this.localAppointments[idx] = json.data;
       save('appointments', this.localAppointments);
-      notifyListeners();
+      notifyListeners(['appointments', 'overview']);
       return json.data;
     }
 
@@ -1070,7 +1352,7 @@ class HospitalApiClient {
       const idx = this.localAppointments.findIndex((a) => a.id === id || a.appointmentNumber === id);
       if (idx !== -1) this.localAppointments[idx] = json.data;
       save('appointments', this.localAppointments);
-      notifyListeners();
+      notifyListeners(['appointments', 'overview']);
       return json.data;
     }
 
@@ -1098,7 +1380,7 @@ class HospitalApiClient {
       const idx = this.localAppointments.findIndex((a) => a.id === id || a.appointmentNumber === id);
       if (idx !== -1) this.localAppointments[idx] = json.data;
       save('appointments', this.localAppointments);
-      notifyListeners();
+      notifyListeners(['appointments', 'overview']);
       return json.data;
     }
 
@@ -1126,7 +1408,7 @@ class HospitalApiClient {
       const idx = this.localAppointments.findIndex((a) => a.id === id || a.appointmentNumber === id);
       if (idx !== -1) this.localAppointments[idx] = json.data;
       save('appointments', this.localAppointments);
-      notifyListeners();
+      notifyListeners(['appointments', 'overview']);
       return json.data;
     }
 
@@ -1176,7 +1458,7 @@ class HospitalApiClient {
       const idx = this.localAppointments.findIndex((a) => a.id === id || a.appointmentNumber === id);
       if (idx !== -1) this.localAppointments[idx] = json.data;
       save('appointments', this.localAppointments);
-      notifyListeners();
+      notifyListeners(['appointments']);
       return json.data;
     }
 
@@ -1205,7 +1487,7 @@ class HospitalApiClient {
       const idx = this.localAppointments.findIndex((a) => a.id === id || a.appointmentNumber === id);
       if (idx !== -1) this.localAppointments[idx] = json.data;
       save('appointments', this.localAppointments);
-      notifyListeners();
+      notifyListeners(['appointments']);
       return json.data;
     }
 
@@ -1233,7 +1515,7 @@ class HospitalApiClient {
       const idx = this.localAppointments.findIndex((a) => a.id === id || a.appointmentNumber === id);
       if (idx !== -1) this.localAppointments[idx] = json.data;
       save('appointments', this.localAppointments);
-      notifyListeners();
+      notifyListeners(['appointments']);
       return json.data;
     }
 
@@ -1262,7 +1544,7 @@ class HospitalApiClient {
       const idx = this.localAppointments.findIndex((a) => a.id === id || a.appointmentNumber === id);
       if (idx !== -1) this.localAppointments[idx] = json.data;
       save('appointments', this.localAppointments);
-      notifyListeners();
+      notifyListeners(['appointments']);
       return json.data;
     }
 
@@ -1306,7 +1588,7 @@ class HospitalApiClient {
             apt.reminderSentAt = new Date().toISOString();
             save('appointments', this.localAppointments);
           }
-          notifyListeners();
+          notifyListeners(['appointments']);
           return json.data;
         }
       }
@@ -1343,7 +1625,7 @@ class HospitalApiClient {
     this.localReminders.unshift(reminder);
     save('reminders', this.localReminders);
     this.addAuditLog('Automated Notification Service', 'System Daemon', `Sent ${channel} Reminder`, 'Appointment Scheduled', `Dispatched automated reminder to ${apt.patientName}`, apt.patientMrn);
-    notifyListeners();
+    notifyListeners(['appointments']);
     return reminder;
   }
 
@@ -1395,7 +1677,7 @@ class HospitalApiClient {
         if (json.success) {
           this.localTriage.unshift(json.data);
           save('triage', this.localTriage);
-          notifyListeners();
+          notifyListeners(['appointments', 'overview']);
           return json.data;
         }
       }
@@ -1431,7 +1713,7 @@ class HospitalApiClient {
     this.localTriage.unshift(newRecord);
     save('triage', this.localTriage);
     this.addAuditLog(newRecord.triageNurse, currentUser.role, 'Emergency Triage Scored', 'Triage Intake', `ESI ${newRecord.esiLevel} assigned to ${newRecord.patientName}`, newRecord.mrn);
-    notifyListeners();
+    notifyListeners(['appointments', 'overview']);
     return newRecord;
   }
 
@@ -1450,7 +1732,7 @@ class HospitalApiClient {
       this.localTriage[idx].triageStatus = status;
       if (room) this.localTriage[idx].assignedRoom = room;
       save('triage', this.localTriage);
-      notifyListeners();
+      notifyListeners(['appointments']);
     }
   }
 
@@ -1554,7 +1836,7 @@ class HospitalApiClient {
     delete (cachedStaff as any).activationPin;
     this.localStaff.unshift(cachedStaff);
     save('staff', this.localStaff);
-    notifyListeners();
+    notifyListeners(['staff', 'doctors']);
     return created;
   }
 
@@ -1576,7 +1858,7 @@ class HospitalApiClient {
           if (idx !== -1) {
             this.localStaff[idx] = json.data;
             save('staff', this.localStaff);
-            notifyListeners();
+            notifyListeners(['staff', 'doctors']);
           }
           return json.data;
         }
@@ -1590,7 +1872,7 @@ class HospitalApiClient {
       this.localStaff[idx] = { ...this.localStaff[idx], ...updates };
       save('staff', this.localStaff);
       this.addAuditLog(currentUser.name, currentUser.role, 'Updated Staff Record', 'Staff Management', `Updated profile of ${this.localStaff[idx].name}`);
-      notifyListeners();
+      notifyListeners(['staff', 'doctors']);
       return this.localStaff[idx];
     }
     throw new Error('Staff member not found');
@@ -1613,7 +1895,7 @@ class HospitalApiClient {
     if (idx !== -1) {
       this.localStaff[idx] = json.data;
       save('staff', this.localStaff);
-      notifyListeners();
+      notifyListeners(['staff', 'doctors']);
     }
     return json.data;
   }
@@ -1635,7 +1917,7 @@ class HospitalApiClient {
     if (idx !== -1) {
       this.localStaff[idx] = json.data;
       save('staff', this.localStaff);
-      notifyListeners();
+      notifyListeners(['staff', 'doctors']);
     }
     return json.data;
   }
@@ -1657,7 +1939,7 @@ class HospitalApiClient {
     if (idx !== -1) {
       this.localStaff[idx] = json.data;
       save('staff', this.localStaff);
-      notifyListeners();
+      notifyListeners(['staff', 'doctors']);
     }
     return json.data;
   }
@@ -1679,7 +1961,7 @@ class HospitalApiClient {
     if (idx !== -1) {
       this.localStaff[idx] = json.data;
       save('staff', this.localStaff);
-      notifyListeners();
+      notifyListeners(['staff', 'doctors']);
     }
     return json.data;
   }
@@ -1841,7 +2123,7 @@ class HospitalApiClient {
           code: json.code
         };
       }
-      notifyListeners();
+      notifyListeners(['staff']);
       return { success: true, data: json.data };
     } catch (err: any) {
       return { success: false, error: err.message || 'Network error creating department' };
@@ -1869,7 +2151,7 @@ class HospitalApiClient {
           code: json.code
         };
       }
-      notifyListeners();
+      notifyListeners(['staff']);
       return { success: true, data: json.data };
     } catch (err: any) {
       return { success: false, error: err.message || 'Network error updating department' };
@@ -1897,7 +2179,7 @@ class HospitalApiClient {
           code: json.code
         };
       }
-      notifyListeners();
+      notifyListeners(['staff']);
       return { success: true, data: json.data };
     } catch (err: any) {
       return { success: false, error: err.message || 'Network error deactivating department' };
@@ -1923,7 +2205,7 @@ class HospitalApiClient {
           code: json.code
         };
       }
-      notifyListeners();
+      notifyListeners(['staff']);
       return { success: true, data: json.data };
     } catch (err: any) {
       return { success: false, error: err.message || 'Network error activating department' };
@@ -1996,7 +2278,7 @@ class HospitalApiClient {
           code: json.code
         };
       }
-      notifyListeners();
+      notifyListeners(['staff', 'doctors']);
       return { success: true, data: json.data };
     } catch (err: any) {
       return { success: false, error: err.message || 'Network error assigning staff to department' };
@@ -2025,7 +2307,7 @@ class HospitalApiClient {
           code: json.code
         };
       }
-      notifyListeners();
+      notifyListeners(['staff', 'doctors']);
       return { success: true, data: json.data };
     } catch (err: any) {
       return { success: false, error: err.message || 'Network error changing primary department' };
@@ -2054,7 +2336,7 @@ class HospitalApiClient {
           code: json.code
         };
       }
-      notifyListeners();
+      notifyListeners(['staff', 'doctors']);
       return { success: true, data: json.data };
     } catch (err: any) {
       return { success: false, error: err.message || 'Network error completing assignment' };
@@ -2084,7 +2366,7 @@ class HospitalApiClient {
           code: json.code
         };
       }
-      notifyListeners();
+      notifyListeners(['staff', 'doctors']);
       return { success: true, data: json.data };
     } catch (err: any) {
       return { success: false, error: err.message || 'Network error transferring assignment' };
@@ -2113,7 +2395,7 @@ class HospitalApiClient {
           code: json.code
         };
       }
-      notifyListeners();
+      notifyListeners(['staff', 'doctors']);
       return { success: true, data: json.data };
     } catch (err: any) {
       return { success: false, error: err.message || 'Network error revoking assignment' };
@@ -2153,7 +2435,7 @@ class HospitalApiClient {
         if (json.success) {
           this.localPrescriptions.unshift(json.data);
           save('prescriptions', this.localPrescriptions);
-          notifyListeners();
+          notifyListeners(['prescriptions', 'overview']);
           return json.data;
         }
       }
@@ -2182,7 +2464,7 @@ class HospitalApiClient {
     this.localPrescriptions.unshift(newRx);
     save('prescriptions', this.localPrescriptions);
     this.addAuditLog(newRx.doctorName, currentUser.role, 'Ordered E-Prescription', 'Medication Dispense', `Prescribed ${newRx.medicationName} for ${newRx.patientName}`, newRx.mrn);
-    notifyListeners();
+    notifyListeners(['prescriptions', 'overview']);
     return newRx;
   }
 
@@ -2206,7 +2488,7 @@ class HospitalApiClient {
       this.localPrescriptions[idx].dispensedBy = pharmacistName;
       save('prescriptions', this.localPrescriptions);
       this.addAuditLog(pharmacistName, 'PHARMACIST', 'Dispensed Medication', 'Medication Dispense', `Dispensed ${this.localPrescriptions[idx].medicationName}`, this.localPrescriptions[idx].mrn);
-      notifyListeners();
+      notifyListeners(['prescriptions', 'stock', 'stock_movements', 'overview']);
     }
   }
 
@@ -2237,7 +2519,7 @@ class HospitalApiClient {
         this.localStock[idx].status = 'in_stock';
       }
       save('stock', this.localStock);
-      notifyListeners();
+      notifyListeners(['stock', 'stock_movements']);
     }
   }
 
@@ -2284,7 +2566,7 @@ class HospitalApiClient {
         if (json.success) {
           this.localStock.unshift(json.data);
           save('stock', this.localStock);
-          notifyListeners();
+          notifyListeners(['stock', 'stock_movements']);
           return json.data;
         }
       }
@@ -2295,7 +2577,7 @@ class HospitalApiClient {
     this.localStock.unshift(newStock);
     save('stock', this.localStock);
     this.addAuditLog(currentUser.name, currentUser.role, 'Added Pharmacy Stock', 'Medication Dispense', `Added ${newStock.drugName} (Qty: ${qty} ${newStock.unit}) to central formulary inventory`);
-    notifyListeners();
+    notifyListeners(['stock', 'stock_movements']);
     return newStock;
   }
 
@@ -2332,7 +2614,7 @@ class HospitalApiClient {
         if (json.success) {
           this.localLabOrders.unshift(json.data);
           save('labs', this.localLabOrders);
-          notifyListeners();
+          notifyListeners(['labs', 'overview']);
           return json.data;
         }
       }
@@ -2357,7 +2639,7 @@ class HospitalApiClient {
     this.localLabOrders.unshift(newOrder);
     save('labs', this.localLabOrders);
     this.addAuditLog(newOrder.orderingDoctor, currentUser.role, 'Ordered Diagnostic Lab', 'Lab Release', `Ordered ${newOrder.testType}`, newOrder.mrn);
-    notifyListeners();
+    notifyListeners(['labs', 'overview']);
     return newOrder;
   }
 
@@ -2379,7 +2661,7 @@ class HospitalApiClient {
       this.localLabOrders[idx] = { ...this.localLabOrders[idx], ...updates };
       save('labs', this.localLabOrders);
       this.addAuditLog('Pathology Lab Technologist', 'DOCTOR', 'Reported Lab Result', 'Lab Release', `Result updated for ${this.localLabOrders[idx].testType}`, this.localLabOrders[idx].mrn);
-      notifyListeners();
+      notifyListeners(['labs', 'overview']);
     }
   }
 
@@ -2409,7 +2691,7 @@ class HospitalApiClient {
           if (idx !== -1) {
             this.localLabOrders[idx] = json.data;
             save('labs', this.localLabOrders);
-            notifyListeners();
+            notifyListeners(['labs', 'overview']);
           }
           return json.data;
         }
@@ -2431,13 +2713,69 @@ class HospitalApiClient {
       this.localLabOrders[idx] = lab;
       save('labs', this.localLabOrders);
       this.addAuditLog(currentUser.name, currentUser.role, 'Verified Lab Result', 'Lab Release', `Lab order ${lab.orderNumber} reviewed & verified`, lab.mrn);
-      notifyListeners();
+      notifyListeners(['labs', 'overview']);
       return lab;
     }
     throw new Error('Lab order not found');
   }
 
   // 9. Billing
+  async getInvoicesPaged(options: {
+    page?: number;
+    limit?: number;
+    search?: string;
+    status?: string;
+  } = {}, signal?: AbortSignal): Promise<{ invoices: BillInvoice[]; total: number; page: number; limit: number; totalPages: number }> {
+    const params = new URLSearchParams();
+    if (options.page) params.set('page', String(options.page));
+    if (options.limit) params.set('limit', String(options.limit));
+    if (options.search) params.set('search', options.search);
+    if (options.status && options.status !== 'all') params.set('status', options.status);
+    const res = await fetch(`/api/billing/invoices?${params.toString()}`, {
+      headers: this.getAuthHeaders(),
+      signal
+    });
+    const json = await res.json();
+    if (!res.ok || !json.success) {
+      throw new Error(json.message || 'Failed to fetch paginated invoices');
+    }
+    return {
+      invoices: json.data || [],
+      total: json.total ?? (json.data?.length || 0),
+      page: json.page || 1,
+      limit: json.limit || 50,
+      totalPages: json.totalPages || 1
+    };
+  }
+
+  async getAuditLogsPaged(options: {
+    page?: number;
+    limit?: number;
+    category?: string;
+    search?: string;
+  } = {}, signal?: AbortSignal): Promise<{ logs: ClinicalAuditLog[]; total: number; page: number; limit: number; totalPages: number }> {
+    const params = new URLSearchParams();
+    if (options.page) params.set('page', String(options.page));
+    if (options.limit) params.set('limit', String(options.limit));
+    if (options.category && options.category !== 'all') params.set('category', options.category);
+    if (options.search) params.set('search', options.search);
+    const res = await fetch(`/api/audit?${params.toString()}`, {
+      headers: this.getAuthHeaders(),
+      signal
+    });
+    const json = await res.json();
+    if (!res.ok || !json.success) {
+      throw new Error(json.message || 'Failed to fetch paginated audit logs');
+    }
+    return {
+      logs: json.data || [],
+      total: json.total ?? (json.data?.length || 0),
+      page: json.page || 1,
+      limit: json.limit || 50,
+      totalPages: json.totalPages || 1
+    };
+  }
+
   async getInvoices(filters?: { patientId?: string; mrn?: string; status?: string }): Promise<BillInvoice[]> {
     try {
       const q = new URLSearchParams();
@@ -2481,7 +2819,7 @@ class HospitalApiClient {
         if (json.success) {
           this.localInvoices.unshift(json.data);
           save('invoices', this.localInvoices);
-          notifyListeners();
+          notifyListeners(['invoices', 'overview']);
           return json.data;
         }
       }
@@ -2514,7 +2852,7 @@ class HospitalApiClient {
     this.localInvoices.unshift(newInv);
     save('invoices', this.localInvoices);
     this.addAuditLog(currentUser.name, currentUser.role, 'Generated Inpatient Bill', 'Billing Clearance', `Invoice ${newInv.invoiceNumber} created for $${subtotal}`, newInv.mrn);
-    notifyListeners();
+    notifyListeners(['invoices', 'overview']);
     return newInv;
   }
 
@@ -2538,7 +2876,7 @@ class HospitalApiClient {
       if (claimStatus) this.localInvoices[idx].insuranceClaimStatus = claimStatus;
       save('invoices', this.localInvoices);
       this.addAuditLog(currentUser.name, currentUser.role, 'Updated Payment Status', 'Billing Clearance', `Invoice ${this.localInvoices[idx].invoiceNumber} marked as ${paymentStatus}`, this.localInvoices[idx].mrn);
-      notifyListeners();
+      notifyListeners(['invoices', 'overview']);
     }
   }
 
@@ -2569,7 +2907,7 @@ class HospitalApiClient {
     if (!res.ok || !json.success) {
       throw new Error(json.message || json.error || 'Failed to issue invoice');
     }
-    notifyListeners();
+    notifyListeners(['invoices', 'overview']);
     return json.data;
   }
 
@@ -2617,7 +2955,7 @@ class HospitalApiClient {
     if (!res.ok || !json.success) {
       throw new Error(json.message || json.error || 'Failed to record payment');
     }
-    notifyListeners();
+    notifyListeners(['invoices', 'overview']);
     return json.data;
   }
 
@@ -2634,7 +2972,7 @@ class HospitalApiClient {
     if (!res.ok || !json.success) {
       throw new Error(json.message || json.error || 'Failed to allocate payment');
     }
-    notifyListeners();
+    notifyListeners(['invoices', 'overview']);
     return json.data;
   }
 
@@ -2674,7 +3012,7 @@ class HospitalApiClient {
     if (!res.ok || !json.success) {
       throw new Error(json.message || json.error || 'Failed to submit refund request');
     }
-    notifyListeners();
+    notifyListeners(['invoices', 'overview']);
     return json.data;
   }
 
@@ -2691,7 +3029,7 @@ class HospitalApiClient {
     if (!res.ok || !json.success) {
       throw new Error(json.message || json.error || 'Failed to approve refund');
     }
-    notifyListeners();
+    notifyListeners(['invoices', 'overview']);
     return json.data;
   }
 
@@ -2708,7 +3046,7 @@ class HospitalApiClient {
     if (!res.ok || !json.success) {
       throw new Error(json.message || json.error || 'Failed to reject refund');
     }
-    notifyListeners();
+    notifyListeners(['invoices', 'overview']);
     return json.data;
   }
 
@@ -2728,7 +3066,7 @@ class HospitalApiClient {
     if (!res.ok || !json.success) {
       throw new Error(json.message || json.error || 'Failed to execute refund');
     }
-    notifyListeners();
+    notifyListeners(['invoices', 'overview']);
     return json.data;
   }
 
@@ -2749,7 +3087,7 @@ class HospitalApiClient {
     if (!res.ok || !json.success) {
       throw new Error(json.message || json.error || 'Failed to configure medication price');
     }
-    notifyListeners();
+    notifyListeners(['stock']);
     return json.data;
   }
 
@@ -2903,7 +3241,7 @@ class HospitalApiClient {
         if (json.success) {
           this.localConsultations.unshift(json.data);
           save('consultations', this.localConsultations);
-          notifyListeners();
+          notifyListeners(['consultations', 'appointments', 'overview']);
           return json.data;
         }
       }
@@ -2914,7 +3252,7 @@ class HospitalApiClient {
     this.localConsultations.unshift(newCon);
     save('consultations', this.localConsultations);
     this.addAuditLog(cur.name, cur.role, 'Completed Ayurvedic Consultation', 'EMR Access', `Consultation ${newCon.consultationNumber} for ${newCon.patientName}`, newCon.patientMrn);
-    notifyListeners();
+    notifyListeners(['consultations', 'appointments', 'overview']);
     return newCon;
   }
 
@@ -2975,7 +3313,7 @@ class HospitalApiClient {
         if (json.success) {
           this.localTreatments.unshift(json.data);
           save('treatments', this.localTreatments);
-          notifyListeners();
+          notifyListeners(['treatments', 'overview']);
           return json.data;
         }
       }
@@ -2986,7 +3324,7 @@ class HospitalApiClient {
     this.localTreatments.unshift(newPlan);
     save('treatments', this.localTreatments);
     this.addAuditLog(cur.name, cur.role, 'Created Treatment Plan', 'EMR Access', `Plan ${newPlan.planNumber} (${newPlan.therapyType}) for ${newPlan.patientName}`, newPlan.patientMrn);
-    notifyListeners();
+    notifyListeners(['treatments', 'overview']);
     return newPlan;
   }
 
@@ -2995,7 +3333,7 @@ class HospitalApiClient {
     if (index !== -1) {
       this.localTreatments[index] = { ...this.localTreatments[index], ...updates };
       save('treatments', this.localTreatments);
-      notifyListeners();
+      notifyListeners(['treatments', 'overview']);
       try {
         await fetch(`/api/treatments/${id}`, {
           method: 'PATCH',
@@ -3078,7 +3416,7 @@ class HospitalApiClient {
         if (json.success) {
           this.localPanchakarma.unshift(json.data);
           save('panchakarma', this.localPanchakarma);
-          notifyListeners();
+          notifyListeners(['panchakarma', 'overview']);
           return json.data;
         }
       }
@@ -3089,7 +3427,7 @@ class HospitalApiClient {
     this.localPanchakarma.unshift(newCourse);
     save('panchakarma', this.localPanchakarma);
     this.addAuditLog(cur.name, cur.role, 'Created Panchakarma Course', 'EMR Access', `Course ${newCourse.courseNumber} (${newCourse.protocol}) for ${newCourse.patientName}`, newCourse.patientMrn);
-    notifyListeners();
+    notifyListeners(['panchakarma', 'overview']);
     return newCourse;
   }
 
@@ -3102,7 +3440,7 @@ class HospitalApiClient {
       course.status = 'Completed';
     }
     save('panchakarma', this.localPanchakarma);
-    notifyListeners();
+    notifyListeners(['panchakarma', 'overview']);
     try {
       await fetch(`/api/panchakarma/${courseId}/session`, {
         method: 'POST',
@@ -3159,7 +3497,7 @@ class HospitalApiClient {
         if (json.success) {
           this.localStockMovements.unshift(json.data);
           save('stock_movements', this.localStockMovements);
-          notifyListeners();
+          notifyListeners(['stock_movements', 'stock']);
           return json.data;
         }
       }
@@ -3169,7 +3507,7 @@ class HospitalApiClient {
 
     this.localStockMovements.unshift(newMove);
     save('stock_movements', this.localStockMovements);
-    notifyListeners();
+    notifyListeners(['stock_movements', 'stock']);
     return newMove;
   }
 
@@ -4138,7 +4476,7 @@ class HospitalApiClient {
     save('stock_movements', this.localStockMovements);
     save('suppliers', this.localSuppliers);
     save('staff', this.localStaff);
-    notifyListeners();
+    // read-only query
   }
 }
 

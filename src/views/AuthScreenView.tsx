@@ -17,7 +17,7 @@ import {
   Users
 } from 'lucide-react';
 import { AppUser } from '../types/hospital';
-import { hospitalApi } from '../services/hospitalApi';
+import { hospitalApi, BackendReadinessStatus } from '../services/hospitalApi';
 
 interface AuthScreenViewProps {
   initialMode?: 'login' | 'activate';
@@ -25,6 +25,8 @@ interface AuthScreenViewProps {
   onReturnToDashboard: () => void;
   users?: AppUser[];
   currentUser?: AppUser;
+  backendReadiness?: BackendReadinessStatus;
+  onRetryBackendConnection?: () => void;
 }
 
 export const AuthScreenView: React.FC<AuthScreenViewProps> = ({
@@ -32,7 +34,9 @@ export const AuthScreenView: React.FC<AuthScreenViewProps> = ({
   onLoginSuccess,
   onReturnToDashboard,
   users = hospitalApi.getUsers(),
-  currentUser = hospitalApi.getCurrentUser()
+  currentUser = hospitalApi.getCurrentUser(),
+  backendReadiness = 'idle',
+  onRetryBackendConnection
 }) => {
   const [mode, setMode] = useState<'login' | 'activate'>(initialMode);
 
@@ -157,11 +161,17 @@ export const AuthScreenView: React.FC<AuthScreenViewProps> = ({
       <div className="flex-1 flex flex-col lg:flex-row w-full min-h-[calc(100vh-48px)]">
         {/* Left Side: Exact Hospital Photo Asset provided by user */}
         <div className="relative w-full lg:w-[61%] min-h-[340px] lg:min-h-full flex items-center justify-center overflow-hidden bg-[#020b24]">
-          <img
-            src="/assets/aistudio/LOGIN_05a89b00.png"
-            alt="Sahachara Ayurveda Yoga Ecoliving"
-            className="absolute inset-0 w-full h-full object-cover select-none pointer-events-none"
-          />
+          <picture className="absolute inset-0 w-full h-full">
+            <source srcSet="/assets/aistudio/LOGIN_05a89b00.webp" type="image/webp" />
+            <img
+              src="/assets/aistudio/LOGIN_05a89b00.png"
+              alt="Sahachara Ayurveda Yoga Ecoliving"
+              fetchPriority="high"
+              loading="eager"
+              decoding="async"
+              className="w-full h-full object-cover select-none pointer-events-none"
+            />
+          </picture>
           {/* Subtle gradient overlay to enhance legibility and clinical branding */}
           <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-black/20 pointer-events-none" />
 
@@ -287,6 +297,26 @@ export const AuthScreenView: React.FC<AuthScreenViewProps> = ({
                     </button>
                   </div>
                 </div>
+
+                {/* Backend Readiness Status Indicator (Non-blocking cold start feedback) */}
+                {backendReadiness !== 'idle' && backendReadiness !== 'ready' && (
+                  <div className="flex items-center justify-between text-xs px-3 py-2 bg-[#f4f4f4] border-l-2 border-[#0f62fe] text-[#525252]">
+                    <span>
+                      {backendReadiness === 'checking' && 'Connecting to clinical server...'}
+                      {backendReadiness === 'waking' && 'Waking up clinical server (free-tier cold start, ~30-50s)...'}
+                      {backendReadiness === 'error' && 'Clinical server unreachable or still initializing.'}
+                    </span>
+                    {backendReadiness === 'error' && onRetryBackendConnection && (
+                      <button
+                        type="button"
+                        onClick={onRetryBackendConnection}
+                        className="text-[#0f62fe] font-medium hover:underline ml-2 shrink-0 cursor-pointer"
+                      >
+                        Retry
+                      </button>
+                    )}
+                  </div>
+                )}
 
                 {/* Sign in Button */}
                 <button

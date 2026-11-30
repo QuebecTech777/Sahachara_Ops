@@ -86,11 +86,35 @@ export const PatientsDirectoryView: React.FC<PatientsDirectoryViewProps> = ({
   const [selectedFilter, setSelectedFilter] = useState<'all' | 'inpatient' | 'outpatient' | 'discharged' | 'archived'>('all');
   const [dossierPatient, setDossierPatient] = useState<Patient | null>(null);
   const [downloadPatient, setDownloadPatient] = useState<Patient | null>(null);
+  const [serverPage, setServerPage] = useState<number>(1);
+  const [serverPatients, setServerPatients] = useState<Patient[] | null>(null);
+  const [serverTotal, setServerTotal] = useState<number>(patients.length);
+  const [serverTotalPages, setServerTotalPages] = useState<number>(1);
+
+  React.useEffect(() => {
+    let isCancelled = false;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    import('../services/hospitalApi').then(({ hospitalApi }) => {
+      hospitalApi
+        .searchPatients({ page: serverPage, limit: 50 }, controller?.signal)
+        .then((res) => {
+          if (isCancelled) return;
+          setServerPatients(res.patients);
+          setServerTotal(res.total);
+          setServerTotalPages(res.totalPages);
+        })
+        .catch(() => {});
+    });
+    return () => {
+      isCancelled = true;
+      controller?.abort();
+    };
+  }, [serverPage, patients.length]);
 
   const permissions = ROLE_PERMISSIONS[currentUserRole];
 
-  const handleQuickExportPdf = (patientToExport: Patient) => {
-    const doc = generatePatientSummaryPDF({
+  const handleQuickExportPdf = async (patientToExport: Patient) => {
+    const doc = await generatePatientSummaryPDF({
       patient: patientToExport,
       consultations,
       treatments: treatmentPlans,
@@ -110,7 +134,8 @@ export const PatientsDirectoryView: React.FC<PatientsDirectoryViewProps> = ({
     }
   };
 
-  const filteredPatients = patients.filter((p) => {
+  const activePatients = serverPatients ?? patients;
+  const filteredPatients = activePatients.filter((p) => {
     if (selectedFilter === 'all') return p.status !== 'archived';
     if (selectedFilter === 'archived') return p.status === 'archived';
     if (selectedFilter === 'outpatient') return (p.admissionStatus === 'outpatient' || !p.admissionStatus) && p.status !== 'archived';
@@ -588,6 +613,32 @@ export const PatientsDirectoryView: React.FC<PatientsDirectoryViewProps> = ({
             );
           }}
         />
+        {serverTotalPages > 1 && (
+          <div className="flex items-center justify-between px-4 py-2.5 bg-[#f4f4f4] border-t border-[#e0e0e0] text-xs text-[#525252]">
+            <span>
+              Server Registry Page <strong className="text-[#161616]">{serverPage}</strong> of{' '}
+              <strong className="text-[#161616]">{serverTotalPages}</strong> ({serverTotal} total records)
+            </span>
+            <div className="flex items-center gap-2">
+              <CarbonButton
+                kind="ghost"
+                size="sm"
+                disabled={serverPage <= 1}
+                onClick={() => setServerPage((p) => Math.max(1, p - 1))}
+              >
+                Previous Page
+              </CarbonButton>
+              <CarbonButton
+                kind="ghost"
+                size="sm"
+                disabled={serverPage >= serverTotalPages}
+                onClick={() => setServerPage((p) => Math.min(serverTotalPages, p + 1))}
+              >
+                Next Page
+              </CarbonButton>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Dedicated Patient Clinical Dossier Module / Modal */}

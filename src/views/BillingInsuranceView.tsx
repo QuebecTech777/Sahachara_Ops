@@ -53,6 +53,34 @@ export const BillingInsuranceView: React.FC<BillingInsuranceViewProps> = ({
   const [isRecordPaymentOpen, setIsRecordPaymentOpen] = useState(false);
   const [isRefundModalOpen, setIsRefundModalOpen] = useState(false);
 
+  const [serverPage, setServerPage] = useState<number>(1);
+  const [serverInvoices, setServerInvoices] = useState<BillInvoice[] | null>(null);
+  const [serverTotal, setServerTotal] = useState<number>(invoices.length);
+  const [serverTotalPages, setServerTotalPages] = useState<number>(1);
+
+  useEffect(() => {
+    let isCancelled = false;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    hospitalApi
+      .getInvoicesPaged(
+        { page: serverPage, limit: 50, status: selectedInvoiceStatus === 'all' ? undefined : selectedInvoiceStatus },
+        controller?.signal
+      )
+      .then((res) => {
+        if (isCancelled) return;
+        setServerInvoices(res.invoices);
+        setServerTotal(res.total);
+        setServerTotalPages(res.totalPages);
+      })
+      .catch(() => {
+        // Retain parent-provided invoices on transient offline/cancelled fetch
+      });
+    return () => {
+      isCancelled = true;
+      controller?.abort();
+    };
+  }, [serverPage, selectedInvoiceStatus, invoices]);
+
   const isSuperAdmin = currentUser?.role === 'SUPER_ADMIN';
   const isAccountant = currentUser?.role === 'ACCOUNTANT';
   const isReceptionist = currentUser?.role === 'RECEPTIONIST';
@@ -81,7 +109,8 @@ export const BillingInsuranceView: React.FC<BillingInsuranceViewProps> = ({
     loadFinancialData();
   }, [invoices]);
 
-  const filteredInvoices = invoices.filter((i) => {
+  const activeInvoices = serverInvoices ?? invoices;
+  const filteredInvoices = activeInvoices.filter((i) => {
     if (selectedInvoiceStatus === 'all') return true;
     if (selectedInvoiceStatus === 'voided') return i.status === 'voided';
     return i.paymentStatus === selectedInvoiceStatus;
@@ -530,6 +559,32 @@ export const BillingInsuranceView: React.FC<BillingInsuranceViewProps> = ({
             searchPlaceholder="Search invoice #, patient name, or MRN..."
             initialSortKey="date"
           />
+          {serverTotalPages > 1 && (
+            <div className="flex items-center justify-between px-4 py-2.5 bg-[#f4f4f4] border border-[#e0e0e0] text-xs text-[#525252]">
+              <span>
+                Server Billing Page <strong className="text-[#161616]">{serverPage}</strong> of{' '}
+                <strong className="text-[#161616]">{serverTotalPages}</strong> ({serverTotal} total invoices)
+              </span>
+              <div className="flex items-center gap-2">
+                <CarbonButton
+                  kind="ghost"
+                  size="sm"
+                  disabled={serverPage <= 1}
+                  onClick={() => setServerPage((p) => Math.max(1, p - 1))}
+                >
+                  Previous Page
+                </CarbonButton>
+                <CarbonButton
+                  kind="ghost"
+                  size="sm"
+                  disabled={serverPage >= serverTotalPages}
+                  onClick={() => setServerPage((p) => Math.min(serverTotalPages, p + 1))}
+                >
+                  Next Page
+                </CarbonButton>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

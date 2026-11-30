@@ -8,7 +8,7 @@ interface NewAppointmentModalProps {
   patients: Patient[];
   doctors: Doctor[];
   selectedPatient?: Patient | null;
-  onSchedule: (data: Partial<Appointment>, sendReminder: boolean, reminderChannel: 'SMS' | 'Email') => Promise<void> | void;
+  onSchedule: (data: Partial<Appointment>) => Promise<void> | void;
 }
 
 export const NewAppointmentModal: React.FC<NewAppointmentModalProps> = ({
@@ -27,8 +27,6 @@ export const NewAppointmentModal: React.FC<NewAppointmentModalProps> = ({
   const [durationMinutes, setDurationMinutes] = useState<number | undefined>(undefined);
   const [type, setType] = useState<Appointment['type']>('General Consultation');
   const [notes, setNotes] = useState('');
-  const [sendReminder, setSendReminder] = useState(true);
-  const [reminderChannel, setReminderChannel] = useState<'SMS' | 'Email'>('SMS');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -41,6 +39,19 @@ export const NewAppointmentModal: React.FC<NewAppointmentModalProps> = ({
     setSubmitting(true);
 
     try {
+      // Convert "10:00 AM" / "02:30 PM" to valid 24-hour ISO-8601 time ("10:00:00" / "14:30:00")
+      const slotMatch = timeSlot.trim().match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
+      let hh = 9;
+      let mm = 0;
+      if (slotMatch) {
+        hh = Number(slotMatch[1]);
+        mm = Number(slotMatch[2]);
+        const ampm = slotMatch[3].toUpperCase();
+        if (ampm === 'PM' && hh < 12) hh += 12;
+        if (ampm === 'AM' && hh === 12) hh = 0;
+      }
+      const isoTime = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:00`;
+
       const newApt: Partial<Appointment> = {
         patientId: currentPatient.id,
         patientName: `${currentPatient.firstName} ${currentPatient.lastName}`,
@@ -53,7 +64,7 @@ export const NewAppointmentModal: React.FC<NewAppointmentModalProps> = ({
         practitionerName: currentDoctor.name,
         practitionerRole: (currentDoctor.department?.toLowerCase().includes('ayurved') || (currentDoctor.specialty as string)?.toLowerCase().includes('ayurved')) ? 'VAIDYA' : 'DOCTOR',
         department: currentDoctor.department,
-        dateTime: `${date}T${timeSlot.replace(' ', '')}`,
+        dateTime: `${date}T${isoTime}+05:30`,
         appointmentDate: date,
         timeSlot,
         durationMinutes: durationMinutes !== undefined && durationMinutes > 0 ? durationMinutes : undefined,
@@ -61,7 +72,7 @@ export const NewAppointmentModal: React.FC<NewAppointmentModalProps> = ({
         notes: notes.trim() || 'Clinical consultation requested.'
       };
 
-      await onSchedule(newApt, sendReminder, reminderChannel);
+      await onSchedule(newApt);
       onClose();
     } catch (err: any) {
       setError(err.message || 'Failed to schedule appointment');
@@ -231,41 +242,6 @@ export const NewAppointmentModal: React.FC<NewAppointmentModalProps> = ({
             <option value="Diagnostic Review">Diagnostic Imaging / Lab Review</option>
             <option value="Urgent Review">Urgent Clinical Review</option>
           </select>
-        </div>
-
-        {/* Automated Reminder Options */}
-        <div className="p-3 bg-[#edf5ff] border border-[#a6c8ff] space-y-2 text-xs">
-          <label className="flex items-center gap-2 cursor-pointer font-semibold text-[#0043ce]">
-            <input
-              type="checkbox"
-              checked={sendReminder}
-              onChange={(e) => setSendReminder(e.target.checked)}
-              className="w-4 h-4 rounded-none text-[#0f62fe]"
-            />
-            <span>Send Automated Reminder Notification to Patient</span>
-          </label>
-          {sendReminder && (
-            <div className="flex items-center gap-4 pl-6 text-[#161616]">
-              <label className="flex items-center gap-1.5 cursor-pointer">
-                <input
-                  type="radio"
-                  name="reminderChannel"
-                  checked={reminderChannel === 'SMS'}
-                  onChange={() => setReminderChannel('SMS')}
-                />
-                <span>SMS Text Message ({currentPatient?.phone || 'On file'})</span>
-              </label>
-              <label className="flex items-center gap-1.5 cursor-pointer">
-                <input
-                  type="radio"
-                  name="reminderChannel"
-                  checked={reminderChannel === 'Email'}
-                  onChange={() => setReminderChannel('Email')}
-                />
-                <span>Email Message ({currentPatient?.email || 'On file'})</span>
-              </label>
-            </div>
-          )}
         </div>
 
         {/* Notes */}
