@@ -1,5 +1,4 @@
-import { jsPDF } from 'jspdf';
-import autoTable from 'jspdf-autotable';
+import type { jsPDF as JsPDFType } from 'jspdf';
 import {
   Patient,
   TreatmentPlan,
@@ -28,7 +27,7 @@ export interface GeneratePdfOptions {
  * Generates an official IBM Carbon-styled accredited clinical summary PDF report
  * using jsPDF and jspdf-autotable.
  */
-export function generatePatientSummaryPDF({
+export async function generatePatientSummaryPDF({
   patient,
   consultations = [],
   treatments = [],
@@ -39,7 +38,11 @@ export function generatePatientSummaryPDF({
   includeTreatments = true,
   includePrescriptions = true,
   includeLabs = true
-}: GeneratePdfOptions): jsPDF {
+}: GeneratePdfOptions): Promise<JsPDFType> {
+  const [{ jsPDF }, { default: autoTable }] = await Promise.all([
+    import('jspdf'),
+    import('jspdf-autotable')
+  ]);
   const doc = new jsPDF({
     orientation: 'portrait',
     unit: 'mm',
@@ -541,7 +544,7 @@ export interface GenerateExecutivePdfOptions {
  * Generates an official IBM Carbon-styled Executive KPI & Hospital Performance Report
  * for hospital administrators using jsPDF and jspdf-autotable.
  */
-export function generateHospitalExecutivePDF({
+export async function generateHospitalExecutivePDF({
   metrics,
   appointments = [],
   consultations = [],
@@ -549,7 +552,11 @@ export function generateHospitalExecutivePDF({
   prescriptions = [],
   generatedBy = 'Hospital Administrator',
   facilityName = 'Sahachara Ayurvedic Hospital & Shodhana Medical Center'
-}: GenerateExecutivePdfOptions): jsPDF {
+}: GenerateExecutivePdfOptions): Promise<JsPDFType> {
+  const [{ jsPDF }, { default: autoTable }] = await Promise.all([
+    import('jspdf'),
+    import('jspdf-autotable')
+  ]);
   const doc = new jsPDF({
     orientation: 'portrait',
     unit: 'mm',

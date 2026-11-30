@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   ShieldCheck,
   Search,
@@ -13,6 +13,7 @@ import { CarbonTag, CarbonTagType } from '../components/carbon/CarbonTag';
 import { CarbonTabs } from '../components/carbon/CarbonTabs';
 import { CarbonButton } from '../components/carbon/CarbonButton';
 import { ClinicalAuditLog } from '../types/hospital';
+import { hospitalApi } from '../services/hospitalApi';
 
 interface AuditLogViewProps {
   auditLogs: ClinicalAuditLog[];
@@ -21,8 +22,26 @@ interface AuditLogViewProps {
 
 export const AuditLogView: React.FC<AuditLogViewProps> = ({ auditLogs, onNotify }) => {
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
+  const [serverPage, setServerPage] = useState<number>(1);
+  const [serverLogs, setServerLogs] = useState<ClinicalAuditLog[] | null>(null);
+  const [serverTotal, setServerTotal] = useState<number>(auditLogs.length);
+  const [serverTotalPages, setServerTotalPages] = useState<number>(1);
 
-  const filteredLogs = auditLogs.filter((l) => {
+  useEffect(() => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    hospitalApi
+      .getAuditLogsPaged({ page: serverPage, limit: 50, category: selectedCategory }, controller?.signal)
+      .then((res) => {
+        setServerLogs(res.logs);
+        setServerTotal(res.total);
+        setServerTotalPages(res.totalPages);
+      })
+      .catch(() => {});
+    return () => controller?.abort();
+  }, [serverPage, selectedCategory, auditLogs.length]);
+
+  const activeLogs = serverLogs ?? auditLogs;
+  const filteredLogs = activeLogs.filter((l) => {
     if (selectedCategory === 'all') return true;
     return l.category === selectedCategory;
   });
@@ -276,6 +295,31 @@ export const AuditLogView: React.FC<AuditLogViewProps> = ({ auditLogs, onNotify 
           </CarbonButton>
         }
       />
+
+      {/* Server-Side Pagination Controls */}
+      <div className="flex items-center justify-between text-xs text-[#525252] bg-white border border-[#e0e0e0] px-4 py-2.5">
+        <span>
+          Server Page <strong>{serverPage}</strong> of <strong>{serverTotalPages}</strong> ({serverTotal} total audit records)
+        </span>
+        <div className="flex items-center gap-2">
+          <CarbonButton
+            kind="ghost"
+            size="sm"
+            disabled={serverPage <= 1}
+            onClick={() => setServerPage((p) => Math.max(1, p - 1))}
+          >
+            Previous Page
+          </CarbonButton>
+          <CarbonButton
+            kind="ghost"
+            size="sm"
+            disabled={serverPage >= serverTotalPages}
+            onClick={() => setServerPage((p) => Math.min(serverTotalPages, p + 1))}
+          >
+            Next Page
+          </CarbonButton>
+        </div>
+      </div>
     </div>
   );
 };

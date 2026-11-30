@@ -1,40 +1,39 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useRef, Suspense, lazy } from 'react';
 import { CarbonHeader } from './components/carbon/CarbonHeader';
 import { CarbonSideNav } from './components/carbon/CarbonSideNav';
 import { CarbonNotification } from './components/carbon/CarbonNotification';
-
-// Views
-import { OverviewDashboard } from './views/OverviewDashboard';
-import { PatientsDirectoryView } from './views/PatientsDirectoryView';
-import { AppointmentsScheduleView } from './views/AppointmentsScheduleView';
-import { DoctorsStaffView } from './views/DoctorsStaffView';
-import { PharmacyView } from './views/PharmacyView';
-import { LaboratoryView } from './views/LaboratoryView';
-import { BillingInsuranceView } from './views/BillingInsuranceView';
-import { AuditLogView } from './views/AuditLogView';
-import { RbacManagementView } from './views/RbacManagementView';
-import { ConsultationsWorkspaceView } from './views/ConsultationsWorkspaceView';
-import { TreatmentsManagementView } from './views/TreatmentsManagementView';
-import { PanchakarmaManagementView } from './views/PanchakarmaManagementView';
-import { ReportsAnalyticsView } from './views/ReportsAnalyticsView';
-import { SettingsWorkspaceView } from './views/SettingsWorkspaceView';
 import { AuthScreenView } from './views/AuthScreenView';
 
-// Modals
-import { CarbonSearchModal } from './components/carbon/CarbonSearchModal';
-import { NewPatientModal } from './components/modals/NewPatientModal';
-import { EditPatientModal } from './components/modals/EditPatientModal';
-import { DeletePatientModal } from './components/modals/DeletePatientModal';
-import { NewAppointmentModal } from './components/modals/NewAppointmentModal';
-import { RescheduleAppointmentModal } from './components/modals/RescheduleAppointmentModal';
-import { CancelAppointmentModal } from './components/modals/CancelAppointmentModal';
-import { PrescriptionModal } from './components/modals/PrescriptionModal';
-import { LabOrderModal } from './components/modals/LabOrderModal';
-import { GenerateBillModal } from './components/modals/GenerateBillModal';
-import { NewPharmacyStockModal } from './components/modals/NewPharmacyStockModal';
+// Lazy-loaded Views (Code-Split per workspace to minimize initial JS payload)
+const OverviewDashboard = lazy(() => import('./views/OverviewDashboard').then((m) => ({ default: m.OverviewDashboard })));
+const PatientsDirectoryView = lazy(() => import('./views/PatientsDirectoryView').then((m) => ({ default: m.PatientsDirectoryView })));
+const AppointmentsScheduleView = lazy(() => import('./views/AppointmentsScheduleView').then((m) => ({ default: m.AppointmentsScheduleView })));
+const DoctorsStaffView = lazy(() => import('./views/DoctorsStaffView').then((m) => ({ default: m.DoctorsStaffView })));
+const PharmacyView = lazy(() => import('./views/PharmacyView').then((m) => ({ default: m.PharmacyView })));
+const LaboratoryView = lazy(() => import('./views/LaboratoryView').then((m) => ({ default: m.LaboratoryView })));
+const BillingInsuranceView = lazy(() => import('./views/BillingInsuranceView').then((m) => ({ default: m.BillingInsuranceView })));
+const ConsultationsWorkspaceView = lazy(() => import('./views/ConsultationsWorkspaceView').then((m) => ({ default: m.ConsultationsWorkspaceView })));
+const TreatmentsManagementView = lazy(() => import('./views/TreatmentsManagementView').then((m) => ({ default: m.TreatmentsManagementView })));
+const PanchakarmaManagementView = lazy(() => import('./views/PanchakarmaManagementView').then((m) => ({ default: m.PanchakarmaManagementView })));
+const ReportsAnalyticsView = lazy(() => import('./views/ReportsAnalyticsView').then((m) => ({ default: m.ReportsAnalyticsView })));
+const SettingsWorkspaceView = lazy(() => import('./views/SettingsWorkspaceView').then((m) => ({ default: m.SettingsWorkspaceView })));
+const RbacManagementView = lazy(() => import('./views/RbacManagementView').then((m) => ({ default: m.RbacManagementView })));
+
+// Lazy-loaded Modals (Loaded on-demand only when opened)
+const CarbonSearchModal = lazy(() => import('./components/carbon/CarbonSearchModal').then((m) => ({ default: m.CarbonSearchModal })));
+const NewPatientModal = lazy(() => import('./components/modals/NewPatientModal').then((m) => ({ default: m.NewPatientModal })));
+const EditPatientModal = lazy(() => import('./components/modals/EditPatientModal').then((m) => ({ default: m.EditPatientModal })));
+const DeletePatientModal = lazy(() => import('./components/modals/DeletePatientModal').then((m) => ({ default: m.DeletePatientModal })));
+const NewAppointmentModal = lazy(() => import('./components/modals/NewAppointmentModal').then((m) => ({ default: m.NewAppointmentModal })));
+const RescheduleAppointmentModal = lazy(() => import('./components/modals/RescheduleAppointmentModal').then((m) => ({ default: m.RescheduleAppointmentModal })));
+const CancelAppointmentModal = lazy(() => import('./components/modals/CancelAppointmentModal').then((m) => ({ default: m.CancelAppointmentModal })));
+const PrescriptionModal = lazy(() => import('./components/modals/PrescriptionModal').then((m) => ({ default: m.PrescriptionModal })));
+const LabOrderModal = lazy(() => import('./components/modals/LabOrderModal').then((m) => ({ default: m.LabOrderModal })));
+const GenerateBillModal = lazy(() => import('./components/modals/GenerateBillModal').then((m) => ({ default: m.GenerateBillModal })));
+const NewPharmacyStockModal = lazy(() => import('./components/modals/NewPharmacyStockModal').then((m) => ({ default: m.NewPharmacyStockModal })));
 
 // API & Types
-import { hospitalApi } from './services/hospitalApi';
+import { hospitalApi, DataDomain, BackendReadinessStatus } from './services/hospitalApi';
 import {
   Patient,
   Doctor,
@@ -182,6 +181,8 @@ export default function App() {
     });
   };
 
+  const [backendReadiness, setBackendReadiness] = useState<BackendReadinessStatus>('idle');
+
   // Synchronous route resolution and asynchronous session verification on mount
   useEffect(() => {
     let isCancelled = false;
@@ -205,14 +206,31 @@ export default function App() {
             setActiveView(initialRoute.view === 'activate' ? 'activate' : 'login');
             setIsAuthInitializing(false);
           }
+          // Non-blocking background readiness check so Render Free wakes up while user types credentials
+          hospitalApi.checkBackendReadiness((status) => {
+            if (!isCancelled) setBackendReadiness(status);
+          });
           return;
         }
 
         // Token present -> MUST be verified with backend
-        const res = await hospitalApi.verifySession(token);
+        let res = await hospitalApi.verifySession(token);
         if (isCancelled) return;
 
+        // If backend is waking up from Render Free idle suspension, wait for readiness before failing
+        if (!res.success && res.isServerUnavailable) {
+          const readiness = await hospitalApi.checkBackendReadiness((status) => {
+            if (!isCancelled) setBackendReadiness(status);
+          });
+          if (isCancelled) return;
+          if (readiness.ready) {
+            res = await hospitalApi.verifySession(token);
+            if (isCancelled) return;
+          }
+        }
+
         if (res.success && res.user) {
+          setBackendReadiness('ready');
           setIsAuthenticated(true);
           setCurrentUser(res.user);
           setUsers(hospitalApi.getUsers());
@@ -222,9 +240,11 @@ export default function App() {
           syncUrlForView(nextView);
           intendedRouteRef.current = null;
         } else {
-          // Token is expired, invalid, tampered, or rejected by backend -> Fail closed
+          // Token is expired, invalid, tampered, or backend unreachable -> Fail closed
           console.warn('[Sahachara Ops] Session verification failed or token expired:', res.error);
-          hospitalApi.logout();
+          if (res.isUnauthorized) {
+            hospitalApi.logout();
+          }
           setIsAuthenticated(false);
           setCurrentUser(null);
           setUsers(hospitalApi.getUsers());
@@ -234,7 +254,6 @@ export default function App() {
       } catch (err) {
         // Network failure during session verification -> Fail closed
         console.error('[Sahachara Ops] Network failure during session verification:', err);
-        hospitalApi.logout();
         if (!isCancelled) {
           setIsAuthenticated(false);
           setCurrentUser(null);
@@ -342,74 +361,406 @@ export default function App() {
   // Patient context for targeted actions
   const [contextPatient, setContextPatient] = useState<Patient | null>(null);
 
-  // Refresh all state (Only when authenticated)
-  const refreshData = useCallback(async () => {
+  // Track loaded domains, generation IDs (stale response protection), and sync versions
+  const loadedDomainsRef = useRef<Set<DataDomain>>(new Set());
+  const domainGenerationRef = useRef<Record<string, number>>({});
+  const knownServerVersionsRef = useRef<Record<string, number>>({});
+  const lastActiveRefreshRef = useRef<number>(Date.now());
+
+  const getRequiredDomainsForView = useCallback((view: string, role: UserRole): DataDomain[] => {
+    const canReadClinical = ['SUPER_ADMIN', 'ADMIN', 'DOCTOR', 'VAIDYA'].includes(role);
+    const canReadBilling = ['SUPER_ADMIN', 'ADMIN', 'ACCOUNTANT', 'RECEPTIONIST'].includes(role);
+    const canReadPharmacy = ['SUPER_ADMIN', 'ADMIN', 'DOCTOR', 'VAIDYA', 'PHARMACIST'].includes(role);
+    const canReadAudit = ['SUPER_ADMIN', 'ADMIN'].includes(role);
+    const canReadAppointments = ['SUPER_ADMIN', 'ADMIN', 'DOCTOR', 'VAIDYA', 'RECEPTIONIST'].includes(role);
+
+    const viewMap: Record<string, DataDomain[]> = {
+      overview: [
+        'overview',
+        ...(canReadAppointments ? ['appointments' as DataDomain] : []),
+        ...(canReadClinical ? ['consultations' as DataDomain, 'panchakarma' as DataDomain] : []),
+        ...(canReadPharmacy ? ['prescriptions' as DataDomain] : [])
+      ],
+      patients: ['patients'],
+      appointments: ['appointments', 'patients', 'doctors'],
+      pharmacy: [
+        ...(canReadPharmacy ? ['prescriptions' as DataDomain, 'stock' as DataDomain] : []),
+        ...(role === 'PHARMACIST' ? ['stock_movements' as DataDomain] : [])
+      ],
+      laboratory: canReadClinical ? ['labs'] : [],
+      billing: canReadBilling ? ['invoices', 'patients'] : [],
+      consultations: canReadClinical ? ['consultations', 'patients', 'doctors'] : [],
+      treatments: canReadClinical ? ['treatments', 'patients', 'doctors'] : [],
+      panchakarma: canReadClinical ? ['panchakarma', 'patients', 'doctors'] : [],
+      doctors: ['doctors', 'staff'],
+      reports: [
+        'patients',
+        ...(canReadAppointments ? ['appointments' as DataDomain] : []),
+        ...(canReadClinical ? ['consultations' as DataDomain, 'treatments' as DataDomain, 'panchakarma' as DataDomain] : []),
+        ...(canReadPharmacy ? ['stock' as DataDomain] : []),
+        ...(canReadBilling ? ['invoices' as DataDomain] : []),
+        'staff'
+      ],
+      settings: ['staff', ...(canReadAudit ? ['audit' as DataDomain] : [])],
+      audit: canReadAudit ? ['audit', 'staff'] : ['staff'],
+      rbac: ['staff']
+    };
+
+    return Array.from(new Set(viewMap[view] || ['overview']));
+  }, []);
+
+  // Domain-scoped, role-aware refresh with stale-response generation protection
+  const refreshData = useCallback(async (targetDomains?: DataDomain[]) => {
     if (!isAuthenticated) return;
+    const capturedSessionGen = hospitalApi.getSessionGeneration();
     try {
       const curUser = hospitalApi.getCurrentUser();
       setCurrentUser(curUser);
       setUsers(hospitalApi.getUsers());
 
-      const [
-        m,
-        p,
-        d,
-        apts,
-        rx,
-        stock,
-        labs,
-        invs,
-        audits,
-        cons,
-        treats,
-        pks,
-        stf,
-        sm
-      ] = await Promise.all([
-        hospitalApi.getOverviewMetrics(),
-        hospitalApi.getPatients(),
-        hospitalApi.getDoctors(),
-        hospitalApi.getAppointments(),
-        hospitalApi.getPrescriptions(),
-        hospitalApi.getMedicationStock(),
-        hospitalApi.getLabOrders(),
-        hospitalApi.getInvoices(),
-        hospitalApi.getAuditLogs(),
-        hospitalApi.getConsultations(),
-        hospitalApi.getTreatments(),
-        hospitalApi.getPanchakarmaCourses(),
-        hospitalApi.getStaff(),
-        curUser.role === 'PHARMACIST' ? hospitalApi.getStockMovements() : Promise.resolve<StockMovement[]>([])
-      ]);
+      const domainsToFetch: DataDomain[] =
+        targetDomains && targetDomains.length > 0 && !targetDomains.includes('all')
+          ? targetDomains
+          : getRequiredDomainsForView(activeView, curUser.role);
 
-      setMetrics(m);
-      setPatients(p);
-      setDoctors(d);
-      setStaff(stf);
-      setAppointments(apts);
-      setPrescriptions(rx);
-      setMedicationStock(stock);
-      setStockMovements(sm);
-      setLabOrders(labs);
-      setInvoices(invs);
-      setAuditLogs(audits);
-      setConsultations(cons);
-      setTreatments(treats);
-      setPanchakarma(pks);
+      const has = (d: DataDomain) => domainsToFetch.includes(d);
+      const nextGen = (d: DataDomain) => {
+        const g = (domainGenerationRef.current[d] || 0) + 1;
+        domainGenerationRef.current[d] = g;
+        return g;
+      };
+      const isFresh = (d: DataDomain, gen: number) =>
+        hospitalApi.getSessionGeneration() === capturedSessionGen &&
+        domainGenerationRef.current[d] === gen;
+
+      const tasks: Promise<void>[] = [];
+
+      if (has('overview')) {
+        const gen = nextGen('overview');
+        tasks.push(
+          hospitalApi.getOverviewMetrics().then((m) => {
+            if (!isFresh('overview', gen)) return;
+            setMetrics(m);
+            loadedDomainsRef.current.add('overview');
+          })
+        );
+      }
+      if (has('patients')) {
+        const gen = nextGen('patients');
+        tasks.push(
+          hospitalApi.getPatients().then((p) => {
+            if (!isFresh('patients', gen)) return;
+            setPatients(p);
+            loadedDomainsRef.current.add('patients');
+          })
+        );
+      }
+      if (has('doctors')) {
+        const gen = nextGen('doctors');
+        tasks.push(
+          hospitalApi.getDoctors().then((d) => {
+            if (!isFresh('doctors', gen)) return;
+            setDoctors(d);
+            loadedDomainsRef.current.add('doctors');
+          })
+        );
+      }
+      if (has('staff')) {
+        const gen = nextGen('staff');
+        tasks.push(
+          hospitalApi.getStaff().then((stf) => {
+            if (!isFresh('staff', gen)) return;
+            setStaff(stf);
+            loadedDomainsRef.current.add('staff');
+          })
+        );
+      }
+      if (has('appointments')) {
+        const gen = nextGen('appointments');
+        tasks.push(
+          hospitalApi.getAppointments().then((apts) => {
+            if (!isFresh('appointments', gen)) return;
+            setAppointments(apts);
+            loadedDomainsRef.current.add('appointments');
+          })
+        );
+      }
+      if (has('prescriptions')) {
+        const gen = nextGen('prescriptions');
+        tasks.push(
+          hospitalApi.getPrescriptions().then((rx) => {
+            if (!isFresh('prescriptions', gen)) return;
+            setPrescriptions(rx);
+            loadedDomainsRef.current.add('prescriptions');
+          })
+        );
+      }
+      if (has('stock')) {
+        const gen = nextGen('stock');
+        tasks.push(
+          hospitalApi.getMedicationStock().then((stock) => {
+            if (!isFresh('stock', gen)) return;
+            setMedicationStock(stock);
+            loadedDomainsRef.current.add('stock');
+          })
+        );
+      }
+      if (has('stock_movements')) {
+        const gen = nextGen('stock_movements');
+        tasks.push(
+          (curUser.role === 'PHARMACIST' ? hospitalApi.getStockMovements() : Promise.resolve<StockMovement[]>([])).then((sm) => {
+            if (!isFresh('stock_movements', gen)) return;
+            setStockMovements(sm);
+            loadedDomainsRef.current.add('stock_movements');
+          })
+        );
+      }
+      if (has('labs')) {
+        const gen = nextGen('labs');
+        tasks.push(
+          hospitalApi.getLabOrders().then((labs) => {
+            if (!isFresh('labs', gen)) return;
+            setLabOrders(labs);
+            loadedDomainsRef.current.add('labs');
+          })
+        );
+      }
+      if (has('invoices')) {
+        const gen = nextGen('invoices');
+        tasks.push(
+          hospitalApi.getInvoices().then((invs) => {
+            if (!isFresh('invoices', gen)) return;
+            setInvoices(invs);
+            loadedDomainsRef.current.add('invoices');
+          })
+        );
+      }
+      if (has('audit')) {
+        const gen = nextGen('audit');
+        tasks.push(
+          hospitalApi.getAuditLogs().then((audits) => {
+            if (!isFresh('audit', gen)) return;
+            setAuditLogs(audits);
+            loadedDomainsRef.current.add('audit');
+          })
+        );
+      }
+      if (has('consultations')) {
+        const gen = nextGen('consultations');
+        tasks.push(
+          hospitalApi.getConsultations().then((cons) => {
+            if (!isFresh('consultations', gen)) return;
+            setConsultations(cons);
+            loadedDomainsRef.current.add('consultations');
+          })
+        );
+      }
+      if (has('treatments')) {
+        const gen = nextGen('treatments');
+        tasks.push(
+          hospitalApi.getTreatments().then((treats) => {
+            if (!isFresh('treatments', gen)) return;
+            setTreatments(treats);
+            loadedDomainsRef.current.add('treatments');
+          })
+        );
+      }
+      if (has('panchakarma')) {
+        const gen = nextGen('panchakarma');
+        tasks.push(
+          hospitalApi.getPanchakarmaCourses().then((pks) => {
+            if (!isFresh('panchakarma', gen)) return;
+            setPanchakarma(pks);
+            loadedDomainsRef.current.add('panchakarma');
+          })
+        );
+      }
+
+      await Promise.allSettled(tasks);
+      lastActiveRefreshRef.current = Date.now();
     } catch (err) {
       console.error('Failed to refresh SahacharaOS hospital data:', err);
     }
-  }, [isAuthenticated]);
+  }, [isAuthenticated, activeView, getRequiredDomainsForView]);
 
+  // Fetch missing domains when switching active workspace
   useEffect(() => {
-    if (isAuthenticated) {
-      refreshData();
-      const unsubscribe = hospitalApi.subscribe(() => {
-        refreshData();
-      });
-      return unsubscribe;
+    if (!isAuthenticated || !currentUser) return;
+    const required = getRequiredDomainsForView(activeView, currentUser.role);
+    const missing = required.filter((d) => !loadedDomainsRef.current.has(d));
+    if (missing.length > 0) {
+      refreshData(missing);
     }
-  }, [isAuthenticated, refreshData]);
+  }, [isAuthenticated, activeView, currentUser, getRequiredDomainsForView, refreshData]);
+
+  // Subscribe to targeted domain invalidations, cross-workstation version sync, visibility & reconnect recovery
+  useEffect(() => {
+    if (!isAuthenticated || !currentUser) {
+      loadedDomainsRef.current.clear();
+      knownServerVersionsRef.current = {};
+      return;
+    }
+
+    const unsubscribe = hospitalApi.subscribe((domains) => {
+      if (domains && domains.length > 0 && !domains.includes('all')) {
+        refreshData(domains);
+      } else {
+        refreshData();
+      }
+    });
+
+    // Determine workspace-appropriate sync interval (0 = on-demand only, no background polling)
+    const getSyncIntervalMs = (): number => {
+      if (activeView === 'reports') return 0;
+      if (['overview', 'appointments', 'consultations', 'pharmacy', 'billing', 'panchakarma', 'laboratory'].includes(activeView)) {
+        return 3000;
+      }
+      return 15000;
+    };
+
+    let syncTimer: ReturnType<typeof setTimeout> | null = null;
+    let activeAbort: AbortController | null = null;
+    let isDisposed = false;
+    let consecutiveFailures = 0;
+
+    const runSyncCheck = async () => {
+      if (isDisposed) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+
+      const intervalMs = getSyncIntervalMs();
+      if (intervalMs === 0) return;
+
+      activeAbort = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const res = await hospitalApi.fetchSyncVersions(activeAbort?.signal);
+      if (isDisposed) return;
+
+      if (res.isUnauthorized) {
+        // Immediate session revocation enforcement (Scenario G)
+        hospitalApi.logout();
+        setIsAuthenticated(false);
+        setCurrentUser(null);
+        setActiveView('login');
+        syncUrlForView('login');
+        setNotification({
+          kind: 'warning',
+          title: 'Session Terminated',
+          subtitle: 'Your staff account session was revoked or suspended by an administrator.'
+        });
+        return;
+      }
+
+      if (res.success && res.versions) {
+        consecutiveFailures = 0;
+        const required = getRequiredDomainsForView(activeView, currentUser.role);
+        const changedDomains: DataDomain[] = [];
+
+        // Invalidate tariff reference cache if another workstation updated tariffs
+        if (
+          res.versions.tariffs !== undefined &&
+          knownServerVersionsRef.current.tariffs !== undefined &&
+          res.versions.tariffs > knownServerVersionsRef.current.tariffs
+        ) {
+          hospitalApi.invalidateRefCache('tariffs');
+          knownServerVersionsRef.current.tariffs = res.versions.tariffs;
+        }
+
+        for (const d of required) {
+          const serverVer = res.versions[d];
+          const prevVer = knownServerVersionsRef.current[d];
+          if (serverVer !== undefined && prevVer !== undefined && serverVer > prevVer) {
+            changedDomains.push(d);
+          } else if (serverVer !== undefined && prevVer === undefined) {
+            // Initial baseline captured
+            knownServerVersionsRef.current[d] = serverVer;
+          }
+        }
+
+        // Mark non-active domains as dirty so switching to them later fetches fresh data
+        for (const [k, v] of Object.entries(res.versions)) {
+          if (!required.includes(k as DataDomain)) {
+            if (knownServerVersionsRef.current[k] !== undefined && v !== knownServerVersionsRef.current[k]) {
+              loadedDomainsRef.current.delete(k as DataDomain);
+            }
+            knownServerVersionsRef.current[k] = v;
+          }
+        }
+
+        // Only advance applied version for active domains AFTER refreshData succeeds
+        if (changedDomains.length > 0) {
+          try {
+            await refreshData(changedDomains);
+            for (const d of changedDomains) {
+              if (res.versions[d] !== undefined) {
+                knownServerVersionsRef.current[d] = res.versions[d];
+              }
+            }
+          } catch {
+            // Leave knownServerVersionsRef un-advanced so next sync cycle retries safely
+          }
+        }
+      } else if (res.isRateLimited) {
+        consecutiveFailures = Math.min(consecutiveFailures + 1, 4);
+      } else if (res.isServerUnavailable) {
+        consecutiveFailures = Math.min(consecutiveFailures + 1, 4);
+      }
+
+      const rateLimitBackoffMs = res.isRateLimited ? (res.retryAfterSeconds || 15) * 1000 : 0;
+
+      if (!isDisposed) {
+        const jitterMs = Math.floor(Math.random() * 400);
+        const baseNextDelay = (consecutiveFailures > 0
+          ? Math.min(30000, 5000 * Math.pow(2, consecutiveFailures - 1))
+          : intervalMs) + jitterMs;
+        syncTimer = setTimeout(runSyncCheck, Math.max(baseNextDelay, rateLimitBackoffMs));
+      }
+    };
+
+    const startSyncLoop = () => {
+      if (syncTimer) clearTimeout(syncTimer);
+      const intervalMs = getSyncIntervalMs();
+      if (intervalMs > 0 && (typeof document === 'undefined' || document.visibilityState === 'visible')) {
+        // Capture initial version baseline immediately (prevents missed updates between boot and first poll)
+        runSyncCheck();
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        consecutiveFailures = 0;
+        runSyncCheck();
+      } else if (syncTimer) {
+        clearTimeout(syncTimer);
+        syncTimer = null;
+      }
+    };
+
+    const handleOnline = () => {
+      consecutiveFailures = 0;
+      runSyncCheck();
+    };
+
+    startSyncLoop();
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', handleOnline);
+    }
+
+    return () => {
+      isDisposed = true;
+      unsubscribe();
+      if (syncTimer) clearTimeout(syncTimer);
+      if (activeAbort) activeAbort.abort();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', handleOnline);
+      }
+    };
+  }, [isAuthenticated, currentUser, activeView, getRequiredDomainsForView, refreshData]);
 
 
   const handleUpdateUserRole = (userId: string, newRole: UserRole) => {
@@ -479,14 +830,9 @@ export default function App() {
 
   // Appointment Actions
   const handleScheduleAppointment = async (
-    data: Partial<Appointment>,
-    sendReminder: boolean,
-    reminderChannel: 'SMS' | 'Email'
+    data: Partial<Appointment>
   ) => {
     const apt = await hospitalApi.createAppointment(data);
-    if (sendReminder) {
-      await hospitalApi.sendAppointmentReminder(apt.id, reminderChannel);
-    }
     setNotification({
       kind: 'success',
       title: 'Appointment Scheduled',
@@ -685,19 +1031,80 @@ export default function App() {
     await refreshData();
   };
 
-  const handleSignOut = useCallback(() => {
+  const handleSignOut = useCallback((reason?: 'inactivity' | 'manual') => {
     hospitalApi.logout();
     setIsAuthenticated(false);
     setCurrentUser(null);
+    // Clear all sensitive clinical & financial data from React memory immediately
+    setMetrics(null);
+    setPatients([]);
+    setDoctors([]);
+    setStaff([]);
+    setAppointments([]);
+    setPrescriptions([]);
+    setMedicationStock([]);
+    setStockMovements([]);
+    setLabOrders([]);
+    setInvoices([]);
+    setAuditLogs([]);
+    setConsultations([]);
+    setTreatments([]);
+    setPanchakarma([]);
+    loadedDomainsRef.current.clear();
+    knownServerVersionsRef.current = {};
     intendedRouteRef.current = null;
     setActiveView('login');
     syncUrlForView('login');
     setNotification({
-      kind: 'info',
-      title: 'Signed Out Successfully',
-      subtitle: 'Your clinical session has been terminated securely. Please authenticate to continue.'
+      kind: reason === 'inactivity' ? 'warning' : 'info',
+      title: reason === 'inactivity' ? 'Session Locked Due to Inactivity' : 'Signed Out Successfully',
+      subtitle:
+        reason === 'inactivity'
+          ? 'Your shared-workstation session timed out after 15 minutes of inactivity. Please sign in again.'
+          : 'Your clinical session has been terminated securely. Please authenticate to continue.'
     });
   }, []);
+
+  // Shared workstation inactivity lock (15 minutes of no user interaction; sync polling does NOT reset)
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    const INACTIVITY_TIMEOUT_MS = 15 * 60 * 1000;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const resetIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        handleSignOut('inactivity');
+      }, INACTIVITY_TIMEOUT_MS);
+    };
+
+    const events: (keyof WindowEventMap)[] = ['mousedown', 'keydown', 'touchstart', 'scroll'];
+    events.forEach((ev) => window.addEventListener(ev, resetIdleTimer, { passive: true }));
+    resetIdleTimer();
+
+    return () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      events.forEach((ev) => window.removeEventListener(ev, resetIdleTimer));
+    };
+  }, [isAuthenticated, handleSignOut]);
+
+  // Cross-tab logout and account-switching synchronization via localStorage storage events
+  useEffect(() => {
+    const handleStorageChange = (e: StorageEvent) => {
+      if (e.key === null || e.key === 'sahachara_auth_token') {
+        const currentToken = typeof localStorage !== 'undefined' ? localStorage.getItem('sahachara_auth_token') : null;
+        if (!currentToken) {
+          handleSignOut('manual');
+        } else if (e.newValue && e.oldValue && e.newValue !== e.oldValue) {
+          // Token switched to another staff account in another tab: wipe current state and reload identity
+          handleSignOut('manual');
+          window.location.reload();
+        }
+      }
+    };
+    window.addEventListener('storage', handleStorageChange);
+    return () => window.removeEventListener('storage', handleStorageChange);
+  }, [handleSignOut]);
 
   const handleLoginSuccess = useCallback((user?: AppUser) => {
     try {
@@ -765,6 +1172,10 @@ export default function App() {
         onReturnToDashboard={handleReturnToDashboard}
         users={users}
         currentUser={currentUser || undefined}
+        backendReadiness={backendReadiness}
+        onRetryBackendConnection={() => {
+          hospitalApi.checkBackendReadiness((status) => setBackendReadiness(status));
+        }}
       />
     );
   }
@@ -827,6 +1238,14 @@ export default function App() {
           )}
 
           {/* Dynamic Module View Routing */}
+          <Suspense
+            fallback={
+              <div className="flex flex-col items-center justify-center py-20 text-center">
+                <div className="w-8 h-8 rounded-full border-2 border-[#0f62fe] border-t-transparent animate-spin mb-3" />
+                <div className="text-xs text-[#525252] dark:text-[#8d8d8d]">Loading clinical workspace...</div>
+              </div>
+            }
+          >
           {activeView === 'overview' && (
             <OverviewDashboard
               metrics={metrics}
@@ -1040,108 +1459,133 @@ export default function App() {
               onSignOut={handleSignOut}
             />
           )}
+          </Suspense>
         </main>
       </div>
     </div>
 
-      {/* Patient Management Modals */}
-      <NewPatientModal
-        isOpen={isNewPatientModalOpen}
-        onClose={() => setIsNewPatientModalOpen(false)}
-        onSubmit={handleCreatePatient}
-        currentUserRole={currentUser.role}
-      />
+      {/* Patient Management Modals (Lazy-mounted only when opened) */}
+      <Suspense fallback={null}>
+        {isNewPatientModalOpen && (
+          <NewPatientModal
+            isOpen={isNewPatientModalOpen}
+            onClose={() => setIsNewPatientModalOpen(false)}
+            onSubmit={handleCreatePatient}
+            currentUserRole={currentUser.role}
+          />
+        )}
 
-      <EditPatientModal
-        isOpen={Boolean(editingPatient)}
-        onClose={() => setEditingPatient(null)}
-        patient={editingPatient}
-        currentUserRole={currentUser.role}
-        onSave={handleSavePatientEdits}
-      />
+        {Boolean(editingPatient) && (
+          <EditPatientModal
+            isOpen={Boolean(editingPatient)}
+            onClose={() => setEditingPatient(null)}
+            patient={editingPatient}
+            currentUserRole={currentUser.role}
+            onSave={handleSavePatientEdits}
+          />
+        )}
 
-      <DeletePatientModal
-        isOpen={Boolean(deletingPatient)}
-        onClose={() => setDeletingPatient(null)}
-        patient={deletingPatient}
-        currentUserRole={currentUser.role}
-        onConfirmDelete={handleDeletePatient}
-      />
+        {Boolean(deletingPatient) && (
+          <DeletePatientModal
+            isOpen={Boolean(deletingPatient)}
+            onClose={() => setDeletingPatient(null)}
+            patient={deletingPatient}
+            currentUserRole={currentUser.role}
+            onConfirmDelete={handleDeletePatient}
+          />
+        )}
 
-      {/* Appointment Scheduling Modals */}
-      <NewAppointmentModal
-        isOpen={isNewAppointmentModalOpen}
-        onClose={() => {
-          setIsNewAppointmentModalOpen(false);
-          setContextPatient(null);
-        }}
-        patients={contextPatient ? [contextPatient, ...patients.filter((p) => p.id !== contextPatient.id)] : patients}
-        doctors={doctors}
-        selectedPatient={contextPatient}
-        onSchedule={handleScheduleAppointment}
-      />
+        {/* Appointment Scheduling Modals */}
+        {isNewAppointmentModalOpen && (
+          <NewAppointmentModal
+            isOpen={isNewAppointmentModalOpen}
+            onClose={() => {
+              setIsNewAppointmentModalOpen(false);
+              setContextPatient(null);
+            }}
+            patients={contextPatient ? [contextPatient, ...patients.filter((p) => p.id !== contextPatient.id)] : patients}
+            doctors={doctors}
+            selectedPatient={contextPatient}
+            onSchedule={handleScheduleAppointment}
+          />
+        )}
 
-      <RescheduleAppointmentModal
-        isOpen={Boolean(reschedulingAppointment)}
-        onClose={() => setReschedulingAppointment(null)}
-        appointment={reschedulingAppointment}
-        onReschedule={handleRescheduleAppointment}
-      />
+        {Boolean(reschedulingAppointment) && (
+          <RescheduleAppointmentModal
+            isOpen={Boolean(reschedulingAppointment)}
+            onClose={() => setReschedulingAppointment(null)}
+            appointment={reschedulingAppointment}
+            onReschedule={handleRescheduleAppointment}
+          />
+        )}
 
-      <CancelAppointmentModal
-        isOpen={Boolean(cancellingAppointment)}
-        onClose={() => setCancellingAppointment(null)}
-        appointment={cancellingAppointment}
-        onCancelAppointment={handleCancelAppointment}
-      />
+        {Boolean(cancellingAppointment) && (
+          <CancelAppointmentModal
+            isOpen={Boolean(cancellingAppointment)}
+            onClose={() => setCancellingAppointment(null)}
+            appointment={cancellingAppointment}
+            onCancelAppointment={handleCancelAppointment}
+          />
+        )}
 
-      {/* Clinical Modals */}
-      <PrescriptionModal
-        isOpen={isPrescriptionModalOpen}
-        onClose={() => {
-          setIsPrescriptionModalOpen(false);
-          setContextPatient(null);
-        }}
-        patients={contextPatient ? [contextPatient, ...patients.filter((p) => p.id !== contextPatient.id)] : patients}
-        onSubmit={handleCreatePrescription}
-      />
+        {/* Clinical Modals */}
+        {isPrescriptionModalOpen && (
+          <PrescriptionModal
+            isOpen={isPrescriptionModalOpen}
+            onClose={() => {
+              setIsPrescriptionModalOpen(false);
+              setContextPatient(null);
+            }}
+            patients={contextPatient ? [contextPatient, ...patients.filter((p) => p.id !== contextPatient.id)] : patients}
+            onSubmit={handleCreatePrescription}
+          />
+        )}
 
-      <LabOrderModal
-        isOpen={isLabModalOpen}
-        onClose={() => {
-          setIsLabModalOpen(false);
-          setContextPatient(null);
-        }}
-        patients={contextPatient ? [contextPatient, ...patients.filter((p) => p.id !== contextPatient.id)] : patients}
-        onSubmit={handleCreateLabOrder}
-      />
+        {isLabModalOpen && (
+          <LabOrderModal
+            isOpen={isLabModalOpen}
+            onClose={() => {
+              setIsLabModalOpen(false);
+              setContextPatient(null);
+            }}
+            patients={contextPatient ? [contextPatient, ...patients.filter((p) => p.id !== contextPatient.id)] : patients}
+            onSubmit={handleCreateLabOrder}
+          />
+        )}
 
-      <GenerateBillModal
-        isOpen={isBillingModalOpen}
-        onClose={() => {
-          setIsBillingModalOpen(false);
-          setContextPatient(null);
-        }}
-        patients={contextPatient ? [contextPatient, ...patients.filter((p) => p.id !== contextPatient.id)] : patients}
-        onSubmit={handleCreateInvoice}
-      />
+        {isBillingModalOpen && (
+          <GenerateBillModal
+            isOpen={isBillingModalOpen}
+            onClose={() => {
+              setIsBillingModalOpen(false);
+              setContextPatient(null);
+            }}
+            patients={contextPatient ? [contextPatient, ...patients.filter((p) => p.id !== contextPatient.id)] : patients}
+            onSubmit={handleCreateInvoice}
+          />
+        )}
 
-      {/* Pharmacy Stock Addition Modal */}
-      <NewPharmacyStockModal
-        isOpen={isAddPharmacyStockModalOpen}
-        onClose={() => setIsAddPharmacyStockModalOpen(false)}
-        onSubmit={handleAddPharmacyStock}
-      />
+        {/* Pharmacy Stock Addition Modal */}
+        {isAddPharmacyStockModalOpen && (
+          <NewPharmacyStockModal
+            isOpen={isAddPharmacyStockModalOpen}
+            onClose={() => setIsAddPharmacyStockModalOpen(false)}
+            onSubmit={handleAddPharmacyStock}
+          />
+        )}
 
-      {/* Global Command Search Palette */}
-      <CarbonSearchModal
-        isOpen={isSearchModalOpen}
-        onClose={() => setIsSearchModalOpen(false)}
-        onNavigate={(viewId) => {
-          setActiveView(viewId);
-          setIsSearchModalOpen(false);
-        }}
-      />
+        {/* Global Command Search Palette */}
+        {isSearchModalOpen && (
+          <CarbonSearchModal
+            isOpen={isSearchModalOpen}
+            onClose={() => setIsSearchModalOpen(false)}
+            onNavigate={(viewId) => {
+              setActiveView(viewId);
+              setIsSearchModalOpen(false);
+            }}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }

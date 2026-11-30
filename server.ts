@@ -4,8 +4,8 @@ import './server/telemetry/newrelic.ts';
 import http from 'http';
 import express from 'express';
 import cors from 'cors';
-import { createServer as createViteServer } from 'vite';
 import { apiRouter } from './server/routes.ts';
+import { dbGetSyncVersions, dbCheckSyncTriggersReady } from './server/prismaService.ts';
 import { isSupabaseServerActive } from './server/supabaseServer.ts';
 import { getSessionSecret } from './server/rbacMiddleware.ts';
 import { requestObservabilityMiddleware } from './server/telemetry/requestLogger.ts';
@@ -29,6 +29,7 @@ async function startServer() {
   }
 
   const app = express();
+  app.disable('x-powered-by');
   const server = http.createServer(app);
   const PORT = Number(process.env.PORT) || 3000;
 
@@ -36,6 +37,22 @@ async function startServer() {
   app.set('trust proxy', 1);
 
   const isProduction = process.env.NODE_ENV === 'production';
+
+  // Defense-in-depth HTTP security headers
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    if (isProduction) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    if (req.path.startsWith('/api')) {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+      res.setHeader('Pragma', 'no-cache');
+    }
+    next();
+  });
 
   // Explicitly trusted production origins
   const PRODUCTION_ORIGINS = [
@@ -99,6 +116,21 @@ async function startServer() {
     next(err);
   });
 
+  // Maintenance write-freeze guard: prevents operational writes at the backend during scheduled maintenance
+  app.use('/api', (req, res, next) => {
+    if (process.env.MAINTENANCE_MODE === 'true') {
+      const writeMethods = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+      if (writeMethods.has(req.method.toUpperCase()) && req.path !== '/auth/logout') {
+        return res.status(503).json({
+          success: false,
+          code: 'MAINTENANCE_MODE',
+          error: 'System is in a scheduled maintenance window. Operational writes are temporarily suspended.'
+        });
+      }
+    }
+    return next();
+  });
+
   // Mount API routes with RBAC protection
   app.use('/api', apiRouter);
 
@@ -119,7 +151,8 @@ async function startServer() {
   });
 
   // Health check endpoint for Render & Better Stack uptime monitoring
-  app.get(['/health', '/api/health'], (_req, res) => {
+  app.get(['/health', '/api/health'], async (_req, res) => {
+    const syncVersions = await dbGetSyncVersions().catch(() => null);
     res.json({
       status: 'operational',
       clinic: 'Sahachara Ayurveda Yoga Ecoliving',
@@ -127,6 +160,7 @@ async function startServer() {
       location: 'Mannamkala Road, Munnar Hills, Adimali, Kerala, India 685561',
       domain: 'os.sahachara.com',
       timestamp: new Date().toISOString(),
+      syncLedger: syncVersions ? 'ready' : 'unavailable',
       architecture: {
         frontend: 'React 19 + IBM Carbon Design System v11 (Vercel Ready)',
         backend: 'Express TypeScript Service Architecture (Render Ready)',
@@ -136,17 +170,32 @@ async function startServer() {
     });
   });
 
-  // Root informational route for backend service discovery
-  app.get('/', (_req, res) => {
-    res.json({
-      service: 'Sahachara Ops Clinical Backend Service',
-      status: 'operational',
-      frontend: 'https://os.sahachara.com',
-      health: '/health'
-    });
+  // Strict readiness endpoint: fails closed (503) if sync_versions or any of the 22 triggers are missing/disabled
+  app.get(['/health/ready', '/api/health/ready'], async (_req, res) => {
+    const triggersReady = await dbCheckSyncTriggersReady(true).catch(() => false);
+    if (!triggersReady) {
+      return res.status(503).json({
+        status: 'not_ready',
+        code: 'SYNC_INFRASTRUCTURE_UNAVAILABLE'
+      });
+    }
+    return res.json({ status: 'ready', syncLedger: 'ready', triggers: 'active' });
   });
 
+  // Root informational route for backend service discovery in production
+  if (isProduction) {
+    app.get('/', (_req, res) => {
+      res.json({
+        service: 'Sahachara Ops Clinical Backend Service',
+        status: 'operational',
+        frontend: 'https://os.sahachara.com',
+        health: '/health'
+      });
+    });
+  }
+
   if (!isProduction) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,

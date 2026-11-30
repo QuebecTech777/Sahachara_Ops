@@ -38,6 +38,7 @@ import {
 import {
   prisma,
   isPrismaConnected,
+  dbChangeUserPassword,
   dbGetHospitalProfile,
   dbUpdateHospitalProfile,
   dbGetDepartments,
@@ -106,6 +107,7 @@ import {
   dbCreatePrescription,
   dbDispensePrescription,
   dbGetInvoices,
+  dbGetInvoicesPaged,
   dbGetInvoiceById,
   dbCreateInvoice,
   dbIssueInvoice,
@@ -133,6 +135,7 @@ import {
   dbCreateLabOrder,
   dbUpdateLabOrder,
   dbGetAuditLogs,
+  dbGetAuditLogsPaged,
   dbLogAudit,
   validateAndNormalizeRole,
   dbGetUsers,
@@ -208,10 +211,16 @@ import {
   SchedulingConflictError,
   ClinicalDisciplineMismatchError,
   InvalidSessionStateError,
-  UnconfiguredTurnaroundBufferError
+  UnconfiguredTurnaroundBufferError,
+  dbGetSyncVersions,
+  dbRevokeSession
 } from './prismaService.ts';
 import {
   apiGlobalLimiter,
+  failedAuthIpLimiter,
+  authenticatedUserLimiter,
+  syncPollingLimiter,
+  reportExportLimiter,
   authLoginLimiter,
   therapyAuthReadLimiter,
   therapyAuthMutateLimiter
@@ -219,9 +228,71 @@ import {
 
 export const apiRouter = Router();
 
-// Mount universal rate limiting and authentication context on API routes
+// Mount layered rate limiting and authentication context on API routes:
+// 1. Pre-auth IP limiter (strict 120/min unauthenticated, 5000/min clinic NAT ceiling for verified tokens)
+// 2. Revoked/invalid session IP limiter (caps 401 floods at 120/min even if HMAC signature is valid)
+// 3. Full server-side authentication & session validation
+// 4. Per-user authenticated rate limiter (300/min keyed by verified userId)
 apiRouter.use(apiGlobalLimiter);
+apiRouter.use(failedAuthIpLimiter);
 apiRouter.use(authenticateContext as any);
+apiRouter.use(authenticatedUserLimiter);
+apiRouter.use(['/reports', '/billing/reports', '/patients/:id/dossier'], reportExportLimiter);
+
+// Role-filtered lightweight domain sync version endpoint (zero patient data)
+// Domain version increments are committed atomically inside PostgreSQL via statement-level triggers.
+apiRouter.get('/sync/versions', syncPollingLimiter, requireRole(VALID_USER_ROLES as unknown as UserRole[]), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const role = req.userRole as UserRole;
+    const allVersions = await dbGetSyncVersions();
+    if (!allVersions) {
+      return res.status(503).json({
+        success: false,
+        code: 'SYNC_INFRASTRUCTURE_UNAVAILABLE',
+        message: 'Synchronization ledger is unavailable or pending database migration.'
+      });
+    }
+
+    const allowedDomains = new Set<string>(['overview', 'patients', 'doctors', 'staff']);
+    if (['SUPER_ADMIN', 'ADMIN', 'DOCTOR', 'VAIDYA', 'RECEPTIONIST'].includes(role)) {
+      allowedDomains.add('appointments');
+    }
+    if (['SUPER_ADMIN', 'ADMIN', 'DOCTOR', 'VAIDYA'].includes(role)) {
+      allowedDomains.add('consultations');
+      allowedDomains.add('treatments');
+      allowedDomains.add('panchakarma');
+      allowedDomains.add('labs');
+    }
+    if (['SUPER_ADMIN', 'ADMIN', 'DOCTOR', 'VAIDYA', 'PHARMACIST'].includes(role)) {
+      allowedDomains.add('prescriptions');
+      allowedDomains.add('stock');
+    }
+    if (role === 'PHARMACIST') {
+      allowedDomains.add('stock_movements');
+    }
+    if (['SUPER_ADMIN', 'ADMIN', 'ACCOUNTANT', 'RECEPTIONIST'].includes(role)) {
+      allowedDomains.add('invoices');
+      allowedDomains.add('tariffs');
+    }
+    if (['SUPER_ADMIN', 'ADMIN'].includes(role)) {
+      allowedDomains.add('audit');
+    }
+
+    const versions: Record<string, number> = {};
+    for (const domain of allowedDomains) {
+      versions[domain] = allVersions[domain] ?? 0;
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      success: true,
+      versions,
+      serverTime: new Date().toISOString()
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, message: err?.message || 'Failed to read sync versions' });
+  }
+});
 
 // ==========================================
 // 0. AUTHENTICATION & CLINIC CONFIGURATION
@@ -241,8 +312,37 @@ apiRouter.post('/auth/login', authLoginLimiter, async (req: Request, res: Respon
   }
 });
 
+// Server-side session termination (revokes session jti immediately in PostgreSQL)
+apiRouter.post('/auth/logout', requireRole(VALID_USER_ROLES as unknown as UserRole[]), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    if (req.sessionId) {
+      await dbRevokeSession(req.sessionId, 'user_logout');
+    }
+    res.json({ success: true, message: 'Session revoked server-side.' });
+  } catch (err: any) {
+    res.status(500).json({ success: false, message: 'Failed to revoke server session.' });
+  }
+});
+
+// Authenticated password change: revokes all prior sessions and issues a fresh session token
+apiRouter.post('/auth/change-password', requireRole(VALID_USER_ROLES as unknown as UserRole[]), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { currentPassword, newPassword } = req.body || {};
+    if (!req.userId) {
+      return res.status(401).json({ success: false, error: 'Authentication required.' });
+    }
+    const result = await dbChangeUserPassword(req.userId, String(currentPassword || ''), String(newPassword || ''));
+    if (!result.success) {
+      return res.status(400).json(result);
+    }
+    res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: 'Failed to change password.' });
+  }
+});
+
 // Activate new staff member account via security PIN and set password
-apiRouter.post('/auth/activate', async (req: Request, res: Response) => {
+apiRouter.post('/auth/activate', authLoginLimiter, async (req: Request, res: Response) => {
   try {
     const { email, pin, newPassword } = req.body || {};
     const result = await activateStaffAccount(email, pin, newPassword);
@@ -956,25 +1056,36 @@ apiRouter.patch('/patients/:id', requirePermission(CLINICAL_PERMISSIONS.PATIENT_
     }
   }
 
-  const updated = await dbUpdatePatient(req.params.id, req.body, role);
-  if (!updated) {
-    return res.status(404).json({ success: false, message: 'Patient record not found' });
+  try {
+    const updated = await dbUpdatePatient(req.params.id, req.body, role);
+    if (!updated) {
+      return res.status(404).json({ success: false, message: 'Patient record not found' });
+    }
+
+    const updatedFields = Object.keys(req.body).filter(k => k !== 'id' && k !== 'mrn' && k !== 'expectedUpdatedAt').join(', ');
+    await dbLogAudit(
+      actor,
+      role,
+      'Updated Patient Record',
+      'EMR Access',
+      `Updated fields (${updatedFields}) for patient ${updated.mrn}`,
+      updated.mrn
+    );
+
+    // Background sync to Supabase PostgreSQL when active
+    persistPatientToSupabase(updated).catch(() => {});
+
+    res.json({ success: true, data: updated });
+  } catch (err: any) {
+    if (err?.message?.includes('CONCURRENT_MODIFICATION')) {
+      return res.status(409).json({
+        success: false,
+        code: 'CONCURRENT_MODIFICATION',
+        message: err.message.replace('CONCURRENT_MODIFICATION: ', '')
+      });
+    }
+    res.status(500).json({ success: false, message: err?.message || 'Failed to update patient record' });
   }
-
-  const updatedFields = Object.keys(req.body).filter(k => k !== 'id' && k !== 'mrn').join(', ');
-  await dbLogAudit(
-    actor,
-    role,
-    'Updated Patient Record',
-    'EMR Access',
-    `Updated fields (${updatedFields}) for patient ${updated.mrn}`,
-    updated.mrn
-  );
-
-  // Background sync to Supabase PostgreSQL when active
-  persistPatientToSupabase(updated).catch(() => {});
-
-  res.json({ success: true, data: updated });
 });
 
 // Delete or safely archive patient (Super Administrator only)
@@ -3381,8 +3492,24 @@ apiRouter.get('/billing/invoices', requirePermission(CLINICAL_PERMISSIONS.BILLIN
       startDate: req.query.startDate as string,
       endDate: req.query.endDate as string
     };
+    if (req.query.page !== undefined || req.query.limit !== undefined || req.query.search !== undefined) {
+      const paged = await dbGetInvoicesPaged({
+        ...filters,
+        search: req.query.search ? String(req.query.search) : undefined,
+        page: req.query.page ? Number(req.query.page) : 1,
+        limit: req.query.limit ? Number(req.query.limit) : 50
+      });
+      return res.json({
+        success: true,
+        data: paged.invoices,
+        total: paged.total,
+        page: paged.page,
+        limit: paged.limit,
+        totalPages: paged.totalPages
+      });
+    }
     const invoices = await dbGetInvoices(filters);
-    res.json({ success: true, data: invoices });
+    res.json({ success: true, data: invoices, total: invoices.length });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -4018,8 +4145,24 @@ apiRouter.get('/billing/reports/invoice-register', requirePermission(CLINICAL_PE
       endDate: req.query.endDate as string,
       status: req.query.status as string
     };
+    if (req.query.page !== undefined || req.query.limit !== undefined || req.query.search !== undefined) {
+      const paged = await dbGetInvoicesPaged({
+        ...filters,
+        search: req.query.search ? String(req.query.search) : undefined,
+        page: req.query.page ? Number(req.query.page) : 1,
+        limit: req.query.limit ? Number(req.query.limit) : 50
+      });
+      return res.json({
+        success: true,
+        data: paged.invoices,
+        total: paged.total,
+        page: paged.page,
+        limit: paged.limit,
+        totalPages: paged.totalPages
+      });
+    }
     const invoices = await dbGetInvoices(filters);
-    res.json({ success: true, data: invoices });
+    res.json({ success: true, data: invoices, total: invoices.length });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -4361,9 +4504,25 @@ apiRouter.patch('/rbac/users/:id/role', requireRole(['SUPER_ADMIN', 'ADMIN']), a
 // ==========================================
 // 11. AUDIT LOGS (AuditController)
 // ==========================================
-apiRouter.get('/audit', requireRole(['SUPER_ADMIN', 'ADMIN']), async (_req: Request, res: Response) => {
+apiRouter.get('/audit', requireRole(['SUPER_ADMIN', 'ADMIN']), async (req: Request, res: Response) => {
+  if (req.query.page !== undefined || req.query.limit !== undefined || req.query.search !== undefined || req.query.category !== undefined) {
+    const paged = await dbGetAuditLogsPaged({
+      page: req.query.page ? Number(req.query.page) : 1,
+      limit: req.query.limit ? Number(req.query.limit) : 50,
+      category: req.query.category ? String(req.query.category) : undefined,
+      search: req.query.search ? String(req.query.search) : undefined
+    });
+    return res.json({
+      success: true,
+      data: paged.logs,
+      total: paged.total,
+      page: paged.page,
+      limit: paged.limit,
+      totalPages: paged.totalPages
+    });
+  }
   const logs = await dbGetAuditLogs();
-  res.json({ success: true, data: logs });
+  res.json({ success: true, data: logs, total: logs.length });
 });
 
 // ==========================================

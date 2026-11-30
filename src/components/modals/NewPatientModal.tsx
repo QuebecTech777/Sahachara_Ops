@@ -5,7 +5,6 @@ import {
   DuplicatePatientMatch,
   AllergyStatus,
   MedicalHistoryStatus,
-  CommunicationPreference,
   UserRole
 } from '../../types/hospital';
 import { hospitalApiClient } from '../../services/hospitalApi';
@@ -28,19 +27,15 @@ export const NewPatientModal: React.FC<NewPatientModalProps> = ({
 
   // Basic Demographics
   const [firstName, setFirstName] = useState('');
-  const [middleName, setMiddleName] = useState('');
   const [lastName, setLastName] = useState('');
   const [dob, setDob] = useState('');
   const [age, setAge] = useState<number | ''>('');
   const [gender, setGender] = useState<'Male' | 'Female' | 'Other' | 'Undisclosed'>('Male');
   const [bloodGroup, setBloodGroup] = useState<string>('O+');
-  const [preferredLanguage, setPreferredLanguage] = useState('Malayalam');
 
   // Contact Information
   const [phone, setPhone] = useState('+91 ');
-  const [secondaryPhone, setSecondaryPhone] = useState('');
   const [email, setEmail] = useState('');
-  const [communicationPreference, setCommunicationPreference] = useState<CommunicationPreference>('sms');
 
   // Address
   const [addressLine1, setAddressLine1] = useState('');
@@ -49,11 +44,6 @@ export const NewPatientModal: React.FC<NewPatientModalProps> = ({
   const [district, setDistrict] = useState('');
   const [state, setState] = useState('');
   const [postalCode, setPostalCode] = useState('');
-
-  // Emergency Contact
-  const [emergencyName, setEmergencyName] = useState('');
-  const [emergencyRelation, setEmergencyRelation] = useState('');
-  const [emergencyPhone, setEmergencyPhone] = useState('');
 
   // Clinical Focus & Attending Vaidya
   const [departmentFocus, setDepartmentFocus] = useState('Kayachikitsa (Internal Medicine & Chronic Care)');
@@ -110,26 +100,19 @@ export const NewPatientModal: React.FC<NewPatientModalProps> = ({
   useEffect(() => {
     if (isOpen) {
       setFirstName('');
-      setMiddleName('');
       setLastName('');
       setDob('1985-05-15');
       setAge(41);
       setGender('Male');
       setBloodGroup('O+');
-      setPreferredLanguage('Malayalam');
       setPhone('+91 ');
-      setSecondaryPhone('');
       setEmail('');
-      setCommunicationPreference('sms');
       setAddressLine1('');
       setAddressLine2('');
       setCity('');
       setDistrict('');
       setState('');
       setPostalCode('');
-      setEmergencyName('');
-      setEmergencyRelation('');
-      setEmergencyPhone('');
       setDepartmentFocus('Kayachikitsa (Internal Medicine & Chronic Care)');
       setAssignedDoctorName(availablePractitioners[0]?.name || '');
       setAllergyStatus('not_recorded');
@@ -204,17 +187,13 @@ export const NewPatientModal: React.FC<NewPatientModalProps> = ({
 
     const newPatient: Partial<Patient> & { overrideDuplicate?: boolean } = {
       firstName: firstName.trim(),
-      middleName: middleName.trim() || undefined,
       lastName: lastName.trim(),
       dob: dob || undefined,
       age: age !== '' ? Number(age) : undefined,
       gender,
       bloodGroup: bloodGroup || undefined,
-      preferredLanguage: preferredLanguage || undefined,
       phone: phone.trim(),
-      secondaryPhone: secondaryPhone.trim() || undefined,
       email: email.trim() || undefined,
-      communicationPreference,
       address: combinedAddress || undefined,
       addressLine1: addressLine1.trim() || undefined,
       addressLine2: addressLine2.trim() || undefined,
@@ -222,15 +201,6 @@ export const NewPatientModal: React.FC<NewPatientModalProps> = ({
       district: district.trim() || undefined,
       state: state.trim() || undefined,
       postalCode: postalCode.trim() || undefined,
-      emergencyContact: emergencyName.trim() ? {
-        name: emergencyName.trim(),
-        relationship: emergencyRelation.trim() || 'Contact',
-        phone: emergencyPhone.trim() || '',
-        altPhone: undefined
-      } : undefined,
-      emergencyContactName: emergencyName.trim() || undefined,
-      emergencyContactRelation: emergencyRelation.trim() || undefined,
-      emergencyContactPhone: emergencyPhone.trim() || undefined,
       assignedDoctorName: assignedDoctorName.trim() || undefined,
       admissionStatus: 'outpatient',
       isRegistered: true,
@@ -342,7 +312,7 @@ export const NewPatientModal: React.FC<NewPatientModalProps> = ({
         )}
 
         {/* Name Fields */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
             <label className="block text-xs font-semibold text-[#161616] mb-1">
               First Name *
@@ -353,18 +323,6 @@ export const NewPatientModal: React.FC<NewPatientModalProps> = ({
               value={firstName}
               onChange={(e) => setFirstName(e.target.value)}
               placeholder="e.g. Rajesh"
-              className="w-full carbon-input"
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-semibold text-[#161616] mb-1">
-              Middle Name
-            </label>
-            <input
-              type="text"
-              value={middleName}
-              onChange={(e) => setMiddleName(e.target.value)}
-              placeholder="e.g. Kumar"
               className="w-full carbon-input"
             />
           </div>
@@ -384,7 +342,7 @@ export const NewPatientModal: React.FC<NewPatientModalProps> = ({
         </div>
 
         {/* Demographics */}
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
           <div className="col-span-2 sm:col-span-1">
             <label className="block text-xs font-semibold text-[#161616] mb-1">
               Date of Birth
@@ -446,28 +404,10 @@ export const NewPatientModal: React.FC<NewPatientModalProps> = ({
               <option value="Unknown">Unknown</option>
             </select>
           </div>
-          <div>
-            <label className="block text-xs font-semibold text-[#161616] mb-1">
-              Language
-            </label>
-            <select
-              value={preferredLanguage}
-              onChange={(e) => setPreferredLanguage(e.target.value)}
-              className="w-full carbon-input"
-            >
-              <option value="Malayalam">Malayalam</option>
-              <option value="English">English</option>
-              <option value="Hindi">Hindi</option>
-              <option value="Tamil">Tamil</option>
-              <option value="Kannada">Kannada</option>
-              <option value="Telugu">Telugu</option>
-              <option value="Other">Other</option>
-            </select>
-          </div>
         </div>
 
-        {/* Contact info: Phone (+91), Secondary Phone, Email, Comm Preference */}
-        <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+        {/* Contact info: Phone (+91), Email */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
             <label className="block text-xs font-semibold text-[#161616] mb-1">
               Telephone (India +91) *
@@ -484,18 +424,6 @@ export const NewPatientModal: React.FC<NewPatientModalProps> = ({
           </div>
           <div>
             <label className="block text-xs font-semibold text-[#161616] mb-1">
-              Secondary Phone
-            </label>
-            <input
-              type="text"
-              value={secondaryPhone}
-              onChange={(e) => setSecondaryPhone(e.target.value)}
-              placeholder="+91 98470 YYYYY"
-              className="w-full carbon-input font-mono"
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-semibold text-[#161616] mb-1">
               Email Address
             </label>
             <input
@@ -505,22 +433,6 @@ export const NewPatientModal: React.FC<NewPatientModalProps> = ({
               placeholder="patient@example.com"
               className="w-full carbon-input"
             />
-          </div>
-          <div>
-            <label className="block text-xs font-semibold text-[#161616] mb-1">
-              Comm Preference
-            </label>
-            <select
-              value={communicationPreference}
-              onChange={(e) => setCommunicationPreference(e.target.value as any)}
-              className="w-full carbon-input"
-            >
-              <option value="sms">SMS</option>
-              <option value="whatsapp">WhatsApp</option>
-              <option value="phone">Phone Call</option>
-              <option value="email">Email</option>
-              <option value="none">None</option>
-            </select>
           </div>
         </div>
 
@@ -599,45 +511,6 @@ export const NewPatientModal: React.FC<NewPatientModalProps> = ({
                 onChange={(e) => setPostalCode(e.target.value)}
                 placeholder="e.g. 682020"
                 className="w-full carbon-input font-mono"
-              />
-            </div>
-          </div>
-        </div>
-
-        {/* Emergency Contact */}
-        <div className="p-3 bg-[#f4f4f4] border border-[#e0e0e0] space-y-2">
-          <div className="text-xs font-semibold text-[#161616]">
-            Emergency Contact Information
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div>
-              <label className="block text-[11px] text-[#525252] mb-1">Contact Name</label>
-              <input
-                type="text"
-                value={emergencyName}
-                onChange={(e) => setEmergencyName(e.target.value)}
-                placeholder="e.g. Anjali Menon"
-                className="w-full bg-white border border-[#c6c6c6] h-8 px-2 text-xs"
-              />
-            </div>
-            <div>
-              <label className="block text-[11px] text-[#525252] mb-1">Relationship</label>
-              <input
-                type="text"
-                value={emergencyRelation}
-                onChange={(e) => setEmergencyRelation(e.target.value)}
-                placeholder="e.g. Spouse / Sister"
-                className="w-full bg-white border border-[#c6c6c6] h-8 px-2 text-xs"
-              />
-            </div>
-            <div>
-              <label className="block text-[11px] text-[#525252] mb-1">Emergency Phone</label>
-              <input
-                type="text"
-                value={emergencyPhone}
-                onChange={(e) => setEmergencyPhone(e.target.value)}
-                placeholder="+91 98470 ZZZZZ"
-                className="w-full bg-white border border-[#c6c6c6] h-8 px-2 text-xs font-mono"
               />
             </div>
           </div>

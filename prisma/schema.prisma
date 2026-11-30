@@ -23,14 +23,18 @@ model User {
   mrn               String?   // For patient logins
   isSuspended       Boolean   @default(false)
   suspendedAt       DateTime?
-  archivedAt        DateTime?
-  createdAt         DateTime  @default(now())
-  updatedAt         DateTime  @updatedAt
+  archivedAt           DateTime?
+  sessionInvalidBefore DateTime?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
 
   appointments      Appointment[] @relation("PractitionerAppointments")
   encounters        ClinicalEncounter[] @relation("PractitionerEncounters")
   staffMember       StaffMember?
+  sessions          UserSession[]
 
+  @@index([role])
+  @@index([status])
   @@map("users")
 }
 
@@ -263,6 +267,11 @@ model Consultation {
   createdAt                 DateTime  @default(now())
   updatedAt                 DateTime  @updatedAt
 
+  @@index([patientId])
+  @@index([doctorId])
+  @@index([appointmentId])
+  @@index([dateTime])
+  @@index([patientMrn])
   @@map("consultations")
 }
 
@@ -296,6 +305,10 @@ model TreatmentPlan {
 
   sessions          TherapySession[]
 
+  @@index([patientId])
+  @@index([encounterId])
+  @@index([doctorId])
+  @@index([patientMrn])
   @@map("treatment_plans")
 }
 
@@ -339,6 +352,9 @@ model PanchakarmaCourse {
   sessions            TherapySession[]
   phaseTransitions    PanchakarmaPhaseTransition[]
 
+  @@index([patientId])
+  @@index([responsibleVaidyaId])
+  @@index([patientMrn])
   @@map("panchakarma_courses")
 }
 
@@ -510,6 +526,10 @@ model LabOrder {
   createdAt                DateTime  @default(now())
   updatedAt                DateTime  @updatedAt
 
+  @@index([patientId])
+  @@index([encounterId])
+  @@index([mrn])
+  @@index([status])
   @@map("lab_orders")
 }
 
@@ -857,6 +877,9 @@ model AuditLog {
   details    String
   ipAddress  String?  @default("192.168.1.42")
 
+  @@index([timestamp])
+  @@index([category])
+  @@index([patientMrn])
   @@map("audit_logs")
 }
 
@@ -903,6 +926,8 @@ model HospitalTariff {
   createdAt            DateTime       @default(now())
   updatedAt            DateTime       @updatedAt
 
+  @@index([category])
+  @@index([isActive])
   @@map("hospital_tariffs")
 }
 
@@ -1269,4 +1294,27 @@ model StaffTherapyAuthorization {
   @@map("staff_therapy_authorizations")
   @@index([staffId])
   @@index([isRevoked])
+}
+
+model SyncVersion {
+  domain    String   @id
+  version   Int      @default(1)
+  updatedAt DateTime @updatedAt
+
+  @@map("sync_versions")
+}
+
+model UserSession {
+  id            String    @id @default(uuid())
+  userId        String
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt     DateTime
+  revokedAt     DateTime?
+  revokedReason String?
+  createdAt     DateTime  @default(now())
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@index([revokedAt])
+  @@map("user_sessions")
 }

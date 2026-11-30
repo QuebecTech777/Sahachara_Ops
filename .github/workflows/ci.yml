@@ -77,9 +77,18 @@ jobs:
         run: |
           npm audit --audit-level=critical
 
-      - name: Production Bundle Build (Vite)
+      - name: Production Bundle Build (Vite & Compiled Server)
         run: |
           npm run build
+          npm run build:server
+
+      - name: ShellCheck Operational Backup & Restore Scripts
+        run: |
+          shellcheck scripts/backup-db.sh scripts/restore-db.sh
+
+      - name: Focused Unit Qualification (Vitest)
+        run: |
+          npm run test:unit
 
       - name: Ephemeral CI Database Pre-Migration Bootstrap
         env:
@@ -107,3 +116,8 @@ jobs:
           npm run test:api-security
           npm run test:data-elimination
           npm run test:rls
+          npx tsx scripts/verify-sync-and-reliability.ts
+          npx tsx scripts/verify-phase3b-hardening.ts
+          npx tsx scripts/verify-security-phase4.ts
+          npx tsx scripts/verify-phase4b-closure.ts
+          npx tsx scripts/verify-rate-limiting-nat.ts

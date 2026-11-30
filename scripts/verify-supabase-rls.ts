@@ -69,7 +69,7 @@ async function runVerification() {
     // ------------------------------------------------------------------
     // TEST 1: Table-level RLS & FORCE RLS coverage
     // ------------------------------------------------------------------
-    console.log('[TEST 1] Verifying RLS and FORCE RLS flags on all 38 tables...');
+    console.log('[TEST 1] Verifying RLS and FORCE RLS flags on all 40 tables...');
     const rlsAudit: any[] = await prisma.$queryRaw`
       SELECT 
         c.relname AS table_name,
@@ -81,11 +81,11 @@ async function runVerification() {
       ORDER BY c.relname;
     `;
 
-    assert(rlsAudit.length === 38, `Exactly 38 public application tables found (found ${rlsAudit.length})`);
+    assert(rlsAudit.length === 40, `Exactly 40 public application tables found (found ${rlsAudit.length})`);
     const allRlsEnabled = rlsAudit.every((t) => t.rls_enabled === true);
-    assert(allRlsEnabled, 'Row Level Security is ENABLED on 100% of tables (38/38)');
+    assert(allRlsEnabled, 'Row Level Security is ENABLED on 100% of tables (40/40)');
     const allForceRls = rlsAudit.every((t) => t.force_rls === true);
-    assert(allForceRls, 'FORCE ROW LEVEL SECURITY is ENABLED on 100% of tables (38/38)');
+    assert(allForceRls, 'FORCE ROW LEVEL SECURITY is ENABLED on 100% of tables (40/40)');
 
     // ------------------------------------------------------------------
     // TEST 2: Anonymous ('anon') Role Perimeter Isolation

@@ -3,8 +3,8 @@ services:
     name: sahachara-ayurveda-backend
     runtime: node
     plan: free
-    buildCommand: npm install --include=dev && npx prisma generate
-    startCommand: npm run start
+    buildCommand: npm install --include=dev && npx prisma generate && npm run build:server
+    startCommand: npm run start:prod
     healthCheckPath: /health
     envVars:
       - key: NODE_ENV

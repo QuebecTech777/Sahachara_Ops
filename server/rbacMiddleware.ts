@@ -28,12 +28,15 @@ export interface TokenPayload {
   role: UserRole;
   name: string;
   patientMrn?: string;
+  jti?: string;
+  iat?: number;
   exp: number;
 }
 
 export function generateSessionToken(payload: Omit<TokenPayload, 'exp'>, expiresInSeconds: number = 86400 * 7): string {
-  const exp = Math.floor(Date.now() / 1000) + expiresInSeconds;
-  const fullPayload: TokenPayload = { ...payload, exp };
+  const now = Math.floor(Date.now() / 1000);
+  const exp = now + expiresInSeconds;
+  const fullPayload: TokenPayload = { ...payload, iat: payload.iat ?? now, exp };
   const encodedPayload = Buffer.from(JSON.stringify(fullPayload)).toString('base64url');
   const signature = crypto
     .createHmac('sha256', getSessionSecret())
@@ -64,7 +67,10 @@ export function verifySessionToken(token: string): { valid: boolean; payload?: T
 
   try {
     const payload = JSON.parse(Buffer.from(encodedPayload, 'base64url').toString('utf8')) as TokenPayload;
-    if (payload.exp && payload.exp < Math.floor(Date.now() / 1000)) {
+    if (!payload.userId || typeof payload.userId !== 'string') {
+      return { valid: false, error: 'Missing subject identifier in token' };
+    }
+    if (typeof payload.exp !== 'number' || payload.exp < Math.floor(Date.now() / 1000)) {
       return { valid: false, error: 'Token has expired' };
     }
     if (!isValidUserRole(payload.role)) {
@@ -82,6 +88,7 @@ export interface AuthenticatedRequest extends Request {
   userName?: string;
   patientMrn?: string;
   authUserId?: string;
+  sessionId?: string;
 }
 
 export const ROLE_HIERARCHY: Record<UserRole, number> = {
@@ -190,12 +197,17 @@ export const CLINICAL_PERMISSIONS = {
 export interface ActiveUserCheckResult {
   isActive: boolean;
   isUnavailable?: boolean;
-  statusReason?: 'suspended' | 'archived' | 'not_found' | 'inactive' | 'missing_staff' | 'role_mismatch' | 'unavailable';
+  statusReason?: 'suspended' | 'archived' | 'not_found' | 'inactive' | 'missing_staff' | 'role_mismatch' | 'session_revoked' | 'unavailable';
   currentRole?: UserRole;
   error?: string;
 }
 
-export type ActiveUserChecker = (userId: string, email?: string) => Promise<ActiveUserCheckResult>;
+export type ActiveUserChecker = (
+  userId: string,
+  email?: string,
+  sessionId?: string,
+  tokenIat?: number
+) => Promise<ActiveUserCheckResult>;
 
 let activeUserChecker: ActiveUserChecker | null = null;
 
@@ -371,7 +383,12 @@ export async function authenticateContext(req: AuthenticatedRequest, res: Respon
 
     let check: ActiveUserCheckResult;
     try {
-      check = await activeUserChecker(verified.payload.userId, verified.payload.email);
+      check = await activeUserChecker(
+        verified.payload.userId,
+        verified.payload.email,
+        verified.payload.jti,
+        verified.payload.iat
+      );
     } catch (err: any) {
       console.error('[authenticateContext] ActiveUserChecker threw exception:', err?.message || 'Database lookup failure');
       return res.status(503).json({
@@ -412,6 +429,9 @@ export async function authenticateContext(req: AuthenticatedRequest, res: Respon
       } else if (check.statusReason === 'role_mismatch') {
         code = 'ROLE_MISMATCH';
         message = 'Authentication failed: Account role and staff record role do not match.';
+      } else if (check.statusReason === 'session_revoked') {
+        code = 'SESSION_REVOKED';
+        message = 'Authentication failed: Session has been revoked or invalidated. Please sign in again.';
       }
 
       return res.status(401).json({
@@ -427,6 +447,7 @@ export async function authenticateContext(req: AuthenticatedRequest, res: Respon
     req.userRole = check.currentRole && isValidUserRole(check.currentRole) ? check.currentRole : verified.payload.role;
     req.userName = verified.payload.name;
     req.patientMrn = verified.payload.patientMrn;
+    req.sessionId = verified.payload.jti;
     return next();
   }
 

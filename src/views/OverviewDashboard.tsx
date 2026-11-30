@@ -181,8 +181,8 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
     }, 600);
   };
 
-  const handleGeneratePdfReport = () => {
-    const doc = generateHospitalExecutivePDF({
+  const handleGeneratePdfReport = async () => {
+    const doc = await generateHospitalExecutivePDF({
       metrics,
       appointments,
       consultations,
